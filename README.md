@@ -1,13 +1,19 @@
-# SixEyes 9B5.1 Private Chat Web App (RunPod All-in-One)
+# SixEyes 9B5.1 Autonomous Research Agent & Private Web App (RunPod All-in-One)
 
-A self-contained, single-user chat web app for **`EthanShort/SixEyes-9B5.1-sparse-distill`** running the exact `SixEyes_9B5.1.py` sparse-distilled inference setup (SixEyes-only, base Qwen3.5-9B MLPs and vision encoder freed to minimize VRAM).
+A self-contained, single-user web app and autonomous continual-learning research harness for **`EthanShort/SixEyes-9B5.1-sparse-distill`** running the `SixEyes_9B5.1_prod.py` 1-stream split-precision continual RL runtime (frozen `bf16` general half + trainable `fp32` gated half with 8-bit AdamW, base Qwen3.5-9B MLPs and vision encoder freed).
 
 ## Features
-- **All-in-one RunPod Pod app:** FastAPI + SSE streaming backend and sleek dark-mode chat UI served together on port `8000` (`https://<pod-id>-8000.proxy.runpod.net`).
+- **Autonomous Research & Continual Specialization Agent:** Switch from `Chat` to **`Research Agent`** in the topbar (or run `scripts/run_research_loop.py` headlessly) to run a closed-loop Curiosity → Research → Verify → Consolidate RL loop without a static training dataset:
+  - **All 5 external sources:** Wikipedia API, arXiv Atom API, DuckDuckGo Web Search, sandboxed Local Docs (`RESEARCH_LOCAL_DOCS_DIR`), and a hardened subprocess Python verification sandbox.
+  - **6 compact specialized field packs** (5 focused questions each) with curiosity-driven frontier scoring and field-constrained branching.
+  - **Extrinsic verifier shaping (`r_ext`):** Rewards concise, evidence-grounded direct results, objective held-out conclusion $\Delta\text{NLL}$ prediction gains, and passing Python verification assertions while penalizing chatbot filler, repetition, and reward hacking.
+  - **Option 2 → Option 3 auto-graduation & Coherence Watchdog:** Automatically graduates to Option 3 gate-slot protection once verified findings accumulate, monitors fixed anchor probes for NLL drift, pins verified healthy snapshots, and rolls back automatically on drift.
+  - See [docs/AUTONOMOUS_RESEARCH_AGENT.md](docs/AUTONOMOUS_RESEARCH_AGENT.md) for the complete mathematical specification, security model, API reference, and usage guide.
+- **All-in-one RunPod Pod app:** FastAPI + SSE streaming backend and dark-mode workspace served on port `8000` (`https://<pod-id>-8000.proxy.runpod.net`).
 - **Boots immediately:** Web server starts right away while `Qwen/Qwen3.5-9B` and `EthanShort/SixEyes-9B5.1-sparse-distill` download/load in the background with a live progress bar in the UI.
 - **Single-user auth:** Username + salted `scrypt` password hash, HMAC-SHA256 signed `HttpOnly` cookie (`SameSite=Lax`, auto `Secure` behind RunPod HTTPS proxy), and brute-force rate limiting.
-- **Persistent SQLite chat history:** Stored at `/workspace/data/chats.db` (WAL mode) with search across titles & messages, rename/delete, edit & resend, regenerate, and **one-click Export / Import JSON**.
-- **SixEyes 5.1 controls:** Collapsible settings drawer for system prompt, temperature, top-p, top-k, max tokens, repetition penalty, `gen_state_stream` (0–7), `enable_thinking`, `block_size`, and `kv_refill`.
+- **Persistent SQLite storage:** Chat history at `/workspace/data/chats.db` and research frontier/findings/episodes/watchdog logs at `/workspace/data/research.db` (WAL mode) with one-click JSON export.
+- **Live SixEyes 5.1 controls:** Dynamic NMDA/DEXAT hyperparameters, Option 2/3 Online RL & Signal-Gated NTP tuning, snapshot rollback, and Qwen3.5 thinking stage controls.
 
 ---
 
@@ -54,10 +60,17 @@ Create a RunPod Template pointing to `<your-dockerhub>/sixeyes-9b51-webapp:lates
 
 ---
 
-## 3. Local Dev / UI Testing (No GPU Required)
+## 3. Local Dev / UI Testing & Autonomous Research CLI (No GPU Required)
 
 ```bash
+# Run webapp in mock mode
 MOCK_MODEL=1 APP_USERNAME=ethan APP_PASSWORD=devpass uvicorn app.main:app --port 8000
+
+# Run unit & integration tests
+python3 -W default -m unittest discover -s tests -v
+
+# Run headless autonomous research loop (real GPU or MOCK_MODEL=1)
+python3 scripts/run_research_loop.py --pack bio-continual-learning --episodes 10
 ```
 
-Then open `http://127.0.0.1:8000`.
+Then open `http://127.0.0.1:8000` and switch to the **Research Agent** tab.

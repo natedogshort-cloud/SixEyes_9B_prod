@@ -42,6 +42,9 @@ class Settings:
     workspace_dir: Path
     data_dir: Path
     db_path: Path
+    research_db_path: Path
+    research_local_docs_dir: Path
+    default_research_pack: str
 
     # Auth
     app_username: str
@@ -92,6 +95,24 @@ def load_settings() -> Settings:
     ws = _default_workspace_root()
     data_dir = Path(os.environ.get("DATA_DIR", str(ws / "data")))
     db_path = Path(os.environ.get("DB_PATH", str(data_dir / "chats.db")))
+    research_db_path = Path(
+        os.environ.get("RESEARCH_DB_PATH", str(data_dir / "research.db"))
+    )
+    research_local_docs_dir = Path(
+        os.environ.get("RESEARCH_LOCAL_DOCS_DIR", str(ws / "research_docs"))
+    )
+    raw_pack = os.environ.get(
+        "DEFAULT_RESEARCH_PACK", "bio-continual-learning"
+    ).strip().lower()
+    valid_packs = {
+        "bio-continual-learning",
+        "mechanistic-interpretability",
+        "gpu-systems-and-kernels",
+        "algorithmic-math-and-crypto",
+        "computational-neuroscience",
+        "quantum-error-correction",
+    }
+    default_research_pack = raw_pack if raw_pack in valid_packs else "bio-continual-learning"
     base_weights_dir = Path(
         os.environ.get("BASE_WEIGHTS_DIR", str(ws / "weights" / "Qwen3.5-9B"))
     )
@@ -123,6 +144,9 @@ def load_settings() -> Settings:
         workspace_dir=ws,
         data_dir=data_dir,
         db_path=db_path,
+        research_db_path=research_db_path,
+        research_local_docs_dir=research_local_docs_dir,
+        default_research_pack=default_research_pack,
         app_username=os.environ.get("APP_USERNAME", "ethan").strip(),
         app_password_hash=os.environ.get("APP_PASSWORD_HASH", "").strip(),
         app_password_plain=os.environ.get("APP_PASSWORD", ""),

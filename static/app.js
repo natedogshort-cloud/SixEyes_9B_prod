@@ -26,6 +26,15 @@
     hpDirty: false,
     onlineState: null,
     onlineDirty: false,
+    workspaceMode: "chat", // "chat" | "research"
+    researchSubtab: "episodes",
+    researchState: null,
+    researchDirty: false,
+    researchTimer: null,
+    statusPolling: false,
+    researchPolling: false,
+    researchPollTick: 0,
+    resRenderSig: { episodes: "", frontier: "", findings: "", safety: "" },
     generating: false,
     abortController: null,
     stopFallbackTimer: null,
@@ -44,7 +53,7 @@
   }
 
   function showToast(msg, isError = false) {
-    const el = $("toast");
+    const el = state.workspaceMode === "research" && $("research-toast") ? $("research-toast") : $("toast");
     el.textContent = msg;
     el.classList.toggle("toast-error", isError);
     el.classList.remove("hidden");
@@ -97,16 +106,30 @@
 
     let html = escapeHtml(text);
 
+    // Extract safe http(s) links BEFORE inline code/emphasis so URLs containing * or ` are never corrupted
+    const linkBlocks = [];
+    html = html.replace(
+      /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
+      (_, label, href) => {
+        const idx = linkBlocks.length;
+        linkBlocks.push({ label, href });
+        return `@@${tok}_LINK_${idx}@@`;
+      }
+    );
+
     // Inline code
     html = html.replace(/`([^`\n]+)`/g, "<code>$1</code>");
     // Bold & italic
     html = html.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
     html = html.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
-    // Safe http(s) links
-    html = html.replace(
-      /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
-      '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>'
-    );
+
+    // Restore links cleanly
+    const linkRe = new RegExp(`@@${tok}_LINK_(\\d+)@@`, "g");
+    html = html.replace(linkRe, (match, idxStr) => {
+      const l = linkBlocks[Number(idxStr)];
+      if (!l) return match;
+      return `<a href="${l.href}" target="_blank" rel="noopener noreferrer">${l.label}</a>`;
+    });
 
     // Block-level formatting
     const phLineRe = new RegExp(`^@@${tok}_(CODE|THINK)_\\d+@@$`);
@@ -186,6 +209,12 @@
   // ---------- Views ----------
   function showLogin(configured = true) {
     clearInterval(state.statusTimer);
+    clearInterval(state.researchTimer);
+    state.hpDirty = false;
+    state.onlineDirty = false;
+    state.researchDirty = false;
+    state.workspaceMode = "chat";
+    state.resRenderSig = { episodes: "", frontier: "", findings: "", safety: "" };
     $("splash").classList.add("hidden");
     $("app-view").classList.add("hidden");
     $("login-view").classList.remove("hidden");
@@ -203,8 +232,20 @@
     await pollStatus();
     await loadHyperparams();
     await loadOnlineState();
+    await loadResearchState();
     clearInterval(state.statusTimer);
     state.statusTimer = setInterval(pollStatus, 2500);
+    clearInterval(state.researchTimer);
+    state.researchTimer = setInterval(() => {
+      if (document.hidden) return;
+      state.researchPollTick += 1;
+      const isLive = Boolean(state.researchState && ["running", "stepping"].includes(state.researchState.state));
+      if (isLive) {
+        loadResearchState();
+      } else if (state.workspaceMode === "research" && state.researchPollTick % 4 === 0) {
+        loadResearchState();
+      }
+    }, 2500);
 
     await refreshConversations();
     if (state.conversations.length > 0) {
@@ -216,6 +257,8 @@
 
   // ---------- Status Polling ----------
   async function pollStatus() {
+    if (document.hidden || state.statusPolling) return;
+    state.statusPolling = true;
     try {
       const st = await api("/api/status");
       state.modelStatus = st;
@@ -225,6 +268,8 @@
       renderStatus(st);
     } catch (_) {
       // Ignore transient poll errors
+    } finally {
+      state.statusPolling = false;
     }
   }
 
@@ -287,6 +332,10 @@
         syncOnlineConfigForm(st.online);
       }
     }
+    if (st.research) {
+      const live = st.research.state === "running" || st.research.state === "stepping";
+      $("research-live-dot")?.classList.toggle("hidden", !live);
+    }
 
     $("runtime-info").innerHTML = rows
       .map(([k, v]) => `<dt>${escapeHtml(k)}</dt><dd>${escapeHtml(v)}</dd>`)
@@ -333,6 +382,7 @@
     });
     await refreshConversations();
     await openConversation(conv.id);
+    if (state.workspaceMode !== "chat") setWorkspaceMode("chat");
     closeMobileSidebar();
     $("chat-input").focus();
   }
@@ -345,6 +395,7 @@
     syncSettingsForm(conv);
     renderConversationList();
     renderMessages(conv.messages || []);
+    if (state.workspaceMode !== "chat") setWorkspaceMode("chat");
     closeMobileSidebar();
   }
 
@@ -564,6 +615,8 @@
     $("ol-max-prot").value = c.max_protected_slots ?? 320;
     $("ol-max-tok").value = c.max_update_tokens ?? 512;
     $("ol-max-prot").disabled = c.rl_mode !== "option3";
+    if ($("ol-ext-weight")) $("ol-ext-weight").value = c.extrinsic_weight ?? 0.6;
+    if ($("ol-ext-slot-gate")) $("ol-ext-slot-gate").checked = c.extrinsic_slot_gate !== false;
   }
 
   function renderOnlineTelemetry(ol) {
@@ -594,7 +647,8 @@
       ["Optimizer", t.optimizer || "—"],
       ["Surprise EMA", String(t.surprise_ema ?? "—")],
       ["Last r_DA / r_5HT", `${t.r_da ?? 0} / ${t.r_5ht ?? 0}`],
-      ["Unified r_int / NTP gate", `${t.r_int ?? 0} / ${t.ntp_gate ?? 1}`],
+      ["Unified r_int / r_ext", `${t.r_int ?? 0} / ${t.r_ext === null || t.r_ext === undefined ? "—" : t.r_ext}`],
+      ["NTP gate", String(t.ntp_gate ?? 1)],
       ["Last NTP / RL loss", `${t.ntp_loss ?? 0} / ${t.rl_loss ?? 0}`],
       [
         "t+1 eval (RL / NTP)",
@@ -641,6 +695,8 @@
       open_sigma: parseFloat($("ol-open-sigma").value),
       max_protected_slots: parseInt($("ol-max-prot").value, 10),
       max_update_tokens: parseInt($("ol-max-tok").value, 10),
+      extrinsic_weight: $("ol-ext-weight") ? parseFloat($("ol-ext-weight").value) : 0.6,
+      extrinsic_slot_gate: $("ol-ext-slot-gate") ? $("ol-ext-slot-gate").checked : true,
     };
   }
 
@@ -657,6 +713,7 @@
       "open_sigma",
       "max_protected_slots",
       "max_update_tokens",
+      "extrinsic_weight",
     ];
     if ($("ol-da-manual-on").checked) {
       numericKeys.push("da_ratio_override");
@@ -723,6 +780,343 @@
     if (!btn) return;
     btn.classList.toggle("active", Boolean(enabled));
     btn.textContent = enabled ? "Think: On" : "Think: Off";
+  }
+
+  // ---------- Autonomous Research Agent Workspace ----------
+  function setWorkspaceMode(mode) {
+    state.workspaceMode = mode === "research" ? "research" : "chat";
+    const isRes = state.workspaceMode === "research";
+    $("mode-chat-btn").classList.toggle("active", !isRes);
+    $("mode-research-btn").classList.toggle("active", isRes);
+    $("chat-workspace").classList.toggle("hidden", isRes);
+    $("research-workspace").classList.toggle("hidden", !isRes);
+    $("chat-title").classList.toggle("hidden", isRes);
+    if (isRes) {
+      loadResearchState();
+    }
+  }
+
+  function setResearchSubtab(sub) {
+    state.researchSubtab = sub;
+    document.querySelectorAll(".res-subtab").forEach((b) => {
+      b.classList.toggle("active", b.dataset.subtab === sub);
+    });
+    ["episodes", "frontier", "findings", "safety"].forEach((k) => {
+      $(`res-pane-${k}`)?.classList.toggle("hidden", k !== sub);
+    });
+  }
+
+  async function loadResearchState() {
+    if (state.researchPolling) return;
+    state.researchPolling = true;
+    try {
+      const data = await api("/api/research");
+      state.researchState = data;
+      renderResearchState(data);
+    } catch (_) {
+    } finally {
+      state.researchPolling = false;
+    }
+  }
+
+  function syncResearchConfigForm(data) {
+    const cfg = data.config || {};
+    const packs = data.seed_packs || [];
+    const sel = $("res-pack-select");
+    if (sel && packs.length > 0) {
+      const curOpts = Array.from(sel.options).map((o) => o.value).join(",");
+      const nextOpts = packs.map((p) => p.pack_id).join(",");
+      if (curOpts !== nextOpts) {
+        sel.innerHTML = packs
+          .map((p) => `<option value="${escapeHtml(p.pack_id)}">${escapeHtml(p.name)} — ${escapeHtml(p.field)}</option>`)
+          .join("");
+      }
+      sel.value = cfg.active_pack || packs[0].pack_id;
+    }
+    const enabled = new Set(cfg.enabled_sources || []);
+    document.querySelectorAll(".res-src-cb").forEach((cb) => {
+      cb.checked = enabled.has(cb.value);
+    });
+    if ($("res-max-ep")) $("res-max-ep").value = cfg.max_episodes_per_run ?? 0;
+    if ($("res-pause-sec")) $("res-pause-sec").value = cfg.pause_between_episodes_sec ?? 2.5;
+    if ($("res-max-depth")) $("res-max-depth").value = cfg.max_frontier_depth ?? 3;
+    if ($("res-opt3-after")) $("res-opt3-after").value = cfg.option3_graduate_after_verified ?? 5;
+    if ($("res-wd-every")) $("res-wd-every").value = cfg.watchdog_every ?? 10;
+    if ($("res-wd-drift")) $("res-wd-drift").value = cfg.watchdog_nll_max_drift ?? 0.65;
+    if ($("res-auto-opt3")) $("res-auto-opt3").checked = Boolean(cfg.auto_graduate_option3);
+    if ($("res-heldout-check")) $("res-heldout-check").checked = Boolean(cfg.held_out_prediction_check);
+    if ($("res-think-on")) $("res-think-on").checked = Boolean(cfg.enable_thinking);
+  }
+
+  function renderResearchState(data) {
+    if (!data) return;
+    const isRunning = data.state === "running" || data.state === "stepping";
+    $("research-live-dot")?.classList.toggle("hidden", !isRunning);
+
+    const badge = $("res-state-badge");
+    badge.textContent = data.state || "idle";
+    badge.className = `res-state-badge state-${data.state || "idle"}`;
+    $("res-activity").textContent = data.activity || "Idle";
+
+    $("res-start-btn").classList.toggle("hidden", isRunning);
+    $("res-pause-btn").classList.toggle("hidden", !isRunning);
+    $("res-stop-now-btn").classList.toggle("hidden", !isRunning);
+    $("res-step-btn").disabled = isRunning;
+    $("res-watchdog-btn").disabled = isRunning;
+    $("res-rollback-btn").disabled = isRunning;
+    $("res-reset-db-btn").disabled = isRunning;
+
+    if (data.active_pack) {
+      $("res-pack-desc").textContent = data.active_pack.description || "";
+    }
+    if (!state.researchDirty) {
+      syncResearchConfigForm(data);
+    }
+
+    const st = data.stats || {};
+    $("res-stat-episodes").textContent = String(st.episodes_total ?? 0);
+    $("res-stat-verified").textContent = `${st.verified_findings ?? 0} / ${st.findings_total ?? 0}`;
+    $("res-stat-rext").textContent = Number(st.avg_r_ext ?? 0).toFixed(2);
+    $("res-stat-queued").textContent = String(st.frontier_queued ?? 0);
+    const wdBase = data.watchdog?.baseline_nll;
+    const lastWd = (data.watchdog?.runs || [])[0];
+    $("res-stat-watchdog").textContent =
+      lastWd != null
+        ? `${lastWd.drift >= 0 ? "+" : ""}${lastWd.drift} (${lastWd.healthy ? "ok" : "drift"})`
+        : wdBase != null
+          ? `base ${wdBase}`
+          : "—";
+
+    // Episodes feed (fingerprint-gated + preserves open <details> reasoning traces across polls)
+    const eps = data.episodes || [];
+    const epSig = JSON.stringify(eps);
+    const epList = $("res-episodes-list");
+    if (epSig !== state.resRenderSig.episodes) {
+      state.resRenderSig.episodes = epSig;
+      const openTraceIds = new Set(
+        Array.from(epList.querySelectorAll("details.think-box[open][data-ep-id]")).map((el) => el.dataset.epId)
+      );
+      if (!eps.length) {
+        epList.innerHTML = `<p class="muted small" style="padding:12px;">No episodes yet for this specialized pack. Click <strong>Step (1 Episode)</strong> or <strong>Start Autonomous Loop</strong> to begin.</p>`;
+      } else {
+        epList.innerHTML = eps
+          .map((ep) => {
+            const s1 = ep.step1 || {};
+            const tl = ep.tool || {};
+            const s2 = ep.step2 || {};
+            const v = ep.verifier || {};
+            const ol = ep.online || {};
+            const stCls = ep.status === "verified" ? "ok" : ep.status === "tool_error" ? "err" : "warn";
+            const urlsHtml = (tl.urls || [])
+              .map((u) => {
+                if (/^https?:\/\//i.test(u)) {
+                  return `<a href="${escapeHtml(u)}" target="_blank" rel="noopener noreferrer">${escapeHtml(u)}</a>`;
+                }
+                return `<span class="res-pill">${escapeHtml(u)}</span>`;
+              })
+              .join("");
+            const extraBadges = [];
+            if (v.nll_gain !== null && v.nll_gain !== undefined) {
+              extraBadges.push(`<span class="res-pill ${v.nll_gain > 0 ? "ok" : "warn"}">ΔNLL ${v.nll_gain >= 0 ? "+" : ""}${v.nll_gain}</span>`);
+            }
+            if (v.python_passed !== null && v.python_passed !== undefined) {
+              extraBadges.push(`<span class="res-pill ${v.python_passed ? "ok" : "err"}">Python ${v.python_passed ? "PASS" : "FAIL"}</span>`);
+            }
+            if (v.graduated_option3) {
+              extraBadges.push(`<span class="res-pill ok">Graduated → Option 3</span>`);
+            }
+            const openAttr = openTraceIds.has(String(ep.id)) ? " open" : "";
+            const thinkHtml =
+              s1.thinking || s2.thinking
+                ? `<details class="think-box" data-ep-id="${escapeHtml(ep.id)}"${openAttr}><summary>Internal Reasoning Trace</summary><div class="think-body">${escapeHtml(
+                    [s1.thinking ? `[Step 1]\n${s1.thinking}` : "", s2.thinking ? `[Step 2]\n${s2.thinking}` : ""].filter(Boolean).join("\n\n")
+                  )}</div></details>`
+                : "";
+            return (
+              `<div class="res-card">` +
+              `<div class="res-card-head">` +
+              `<div class="res-card-title">${escapeHtml(ep.question)}</div>` +
+              `<div class="res-badges">` +
+              `<span class="res-pill ${stCls}">${escapeHtml(ep.status)}</span>` +
+              `<span class="res-pill">${escapeHtml((tl.source || "?").toUpperCase())}</span>` +
+              `<span class="res-pill">r_ext ${Number(s2.r_ext ?? 0).toFixed(2)}</span>` +
+              `<span class="res-pill">DA ${Number(ol.r_da ?? 0).toFixed(2)} · 5-HT ${Number(ol.r_5ht ?? 0).toFixed(2)}</span>` +
+              extraBadges.join("") +
+              `</div></div>` +
+              thinkHtml +
+              `<div class="res-section"><strong>Prediction</strong>${escapeHtml(s1.prediction || "—")}</div>` +
+              `<div class="res-section"><strong>Tool (${escapeHtml((tl.source || "").toUpperCase())})</strong><code>${escapeHtml(tl.query || "")}</code> — ${escapeHtml(tl.ok ? tl.evidence_preview || "" : tl.error || "failed")}</div>` +
+              (urlsHtml ? `<div class="res-links">${urlsHtml}</div>` : "") +
+              `<div class="res-section"><strong>Direct Result (${escapeHtml(s2.verdict || "REFINED")})</strong>${escapeHtml(s2.direct_result || "—")}</div>` +
+              `<div class="muted small">Step #${ol.online_steps || 0} · t+1 ${ol.t1_eval_ran ? "ran" : "skip"} · open ${ol.open_mean ?? "—"} · ${ep.elapsed_sec}s</div>` +
+              `</div>`
+            );
+          })
+          .join("");
+      }
+    }
+
+    // Frontier list (fingerprint-gated)
+    const frontier = data.frontier || [];
+    const frSig = JSON.stringify(frontier);
+    if (frSig !== state.resRenderSig.frontier) {
+      state.resRenderSig.frontier = frSig;
+      const fList = $("res-frontier-list");
+      if (!frontier.length) {
+        fList.innerHTML = `<p class="muted small">Frontier is empty.</p>`;
+      } else {
+        fList.innerHTML = frontier
+          .map((q) => {
+            const stCls = q.status === "active" ? "ok" : q.status === "queued" ? "warn" : "";
+            return (
+              `<div class="res-card">` +
+              `<div class="res-card-head">` +
+              `<div class="res-card-title">${escapeHtml(q.question)}</div>` +
+              `<div class="res-badges">` +
+              `<span class="res-pill ${stCls}">${escapeHtml(q.status)}</span>` +
+              `<span class="res-pill">prio ${q.priority}</span>` +
+              `<span class="res-pill">depth ${q.depth}</span>` +
+              (q.surprisal_est != null ? `<span class="res-pill">surp ${q.surprisal_est}</span>` : "") +
+              (q.status !== "active"
+                ? `<button type="button" class="conv-mini-btn del res-del-frontier" data-fid="${escapeHtml(q.id)}" title="Remove">✕</button>`
+                : "") +
+              `</div></div></div>`
+            );
+          })
+          .join("");
+      }
+    }
+
+    // Findings notebook (fingerprint-gated)
+    const findings = data.findings || [];
+    const fnSig = JSON.stringify(findings);
+    if (fnSig !== state.resRenderSig.findings) {
+      state.resRenderSig.findings = fnSig;
+      const fnList = $("res-findings-list");
+      if (!findings.length) {
+        fnList.innerHTML = `<p class="muted small">No findings recorded yet for this pack.</p>`;
+      } else {
+        fnList.innerHTML = findings
+          .map((f) => {
+            const urlsHtml = (f.evidence_urls || [])
+              .map((u) =>
+                /^https?:\/\//i.test(u)
+                  ? `<a href="${escapeHtml(u)}" target="_blank" rel="noopener noreferrer">${escapeHtml(u)}</a>`
+                  : `<span class="res-pill">${escapeHtml(u)}</span>`
+              )
+              .join("");
+            return (
+              `<div class="res-card">` +
+              `<div class="res-card-head">` +
+              `<div class="res-card-title">${escapeHtml(f.question)}</div>` +
+              `<div class="res-badges">` +
+              `<span class="res-pill ${f.verified ? "ok" : "warn"}">${f.verified ? "VERIFIED" : "UNVERIFIED"}</span>` +
+              `<span class="res-pill">${escapeHtml(f.verdict)}</span>` +
+              `<span class="res-pill">r_ext ${f.r_ext}</span>` +
+              `</div></div>` +
+              `<div class="res-section"><strong>Direct Result</strong>${escapeHtml(f.direct_result)}</div>` +
+              (urlsHtml ? `<div class="res-links">${urlsHtml}</div>` : "") +
+              `</div>`
+            );
+          })
+          .join("");
+      }
+    }
+
+    // Safety pane: Snapshots, Watchdog, Local Docs (fingerprint-gated)
+    const snaps = data.snapshots || [];
+    const wds = data.watchdog?.runs || [];
+    const ldocs = data.local_docs || [];
+    const safeSig = JSON.stringify({ snaps, wds, ldocs, isRunning, dir: data.local_docs_dir || "" });
+    if (safeSig !== state.resRenderSig.safety) {
+      state.resRenderSig.safety = safeSig;
+      $("res-snapshots-list").innerHTML = snaps.length
+        ? snaps
+            .map(
+              (s) =>
+                `<div class="res-mini-item">` +
+                `<span><code>${escapeHtml(s.snapshot_dir)}</code> · step ${s.online_steps} · ${escapeHtml(s.tag)} ${s.healthy ? "✓" : ""} ${s.active ? "(active)" : ""}</span>` +
+                `<button type="button" class="btn btn-ghost btn-sm res-snap-rb" data-snap="${escapeHtml(s.snapshot_dir)}" ${isRunning ? "disabled" : ""}>Restore</button>` +
+                `</div>`
+            )
+            .join("")
+        : `<span class="muted small">No saved online snapshots yet.</span>`;
+
+      $("res-watchdog-list").innerHTML = wds.length
+        ? wds
+            .map(
+              (w) =>
+                `<div class="res-mini-item">` +
+                `<span>Ep #${w.episode_num} · NLL ${w.probe_nll} (drift ${w.drift >= 0 ? "+" : ""}${w.drift})</span>` +
+                `<span class="res-pill ${w.healthy ? "ok" : "err"}">${w.rolled_back ? "ROLLED BACK" : w.healthy ? "HEALTHY" : "ALERT"}</span>` +
+                `</div>`
+            )
+            .join("")
+        : `<span class="muted small">No watchdog runs yet.</span>`;
+
+      $("res-local-dir").textContent = data.local_docs_dir || "";
+      $("res-local-docs-list").innerHTML = ldocs.length
+        ? ldocs
+            .map(
+              (d) =>
+                `<div class="res-mini-item"><code>${escapeHtml(d.path)}</code><span class="muted">${d.size_kb} KB</span></div>`
+            )
+            .join("")
+        : `<span class="muted small">Drop .md, .txt, .py, .tex, or .pdf files into this folder to enable local research.</span>`;
+    }
+  }
+
+  function readResearchConfigForm() {
+    const sources = Array.from(document.querySelectorAll(".res-src-cb"))
+      .filter((cb) => cb.checked)
+      .map((cb) => cb.value);
+    return {
+      active_pack: $("res-pack-select").value,
+      enabled_sources: sources,
+      max_episodes_per_run: parseInt($("res-max-ep").value, 10),
+      pause_between_episodes_sec: parseFloat($("res-pause-sec").value),
+      max_frontier_depth: parseInt($("res-max-depth").value, 10),
+      option3_graduate_after_verified: parseInt($("res-opt3-after").value, 10),
+      watchdog_every: parseInt($("res-wd-every").value, 10),
+      watchdog_nll_max_drift: parseFloat($("res-wd-drift").value),
+      auto_graduate_option3: $("res-auto-opt3").checked,
+      held_out_prediction_check: $("res-heldout-check").checked,
+      enable_thinking: $("res-think-on").checked,
+    };
+  }
+
+  async function applyResearchConfig() {
+    const payload = readResearchConfigForm();
+    if (!payload.enabled_sources.length) {
+      showToast("Keep at least one research source enabled.", true);
+      return;
+    }
+    const numKeys = [
+      "max_episodes_per_run",
+      "pause_between_episodes_sec",
+      "max_frontier_depth",
+      "option3_graduate_after_verified",
+      "watchdog_every",
+      "watchdog_nll_max_drift",
+    ];
+    for (const k of numKeys) {
+      if (!Number.isFinite(payload[k])) {
+        showToast(`Please enter a valid number for ${k}`, true);
+        return;
+      }
+    }
+    try {
+      const updated = await api("/api/research/config", {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      });
+      state.researchState = updated;
+      state.researchDirty = false;
+      renderResearchState(updated);
+      showToast(`Research config saved (${updated.active_pack?.name || payload.active_pack})`);
+    } catch (err) {
+      showToast(err.message || "Failed to update research config", true);
+    }
   }
 
   // ---------- Settings Drawer ----------
@@ -1301,13 +1695,183 @@
         updateDaRatioHint($("ol-da-manual-on").checked, v);
       }
     });
-    ["ol-lr", "ol-surprise-target", "ol-intrinsic-cap", "ol-cross-turn-weight", "ol-autosave", "ol-open-target", "ol-open-sigma", "ol-max-prot", "ol-max-tok"].forEach((id) => {
+    ["ol-lr", "ol-surprise-target", "ol-intrinsic-cap", "ol-cross-turn-weight", "ol-autosave", "ol-open-target", "ol-open-sigma", "ol-max-prot", "ol-max-tok", "ol-ext-weight", "ol-ext-slot-gate"].forEach((id) => {
+      if (!$(id)) return;
       $(id).addEventListener("input", () => { state.onlineDirty = true; });
       $(id).addEventListener("change", () => { state.onlineDirty = true; });
     });
     $("online-apply-btn").addEventListener("click", applyOnlineConfig);
     $("online-save-btn").addEventListener("click", saveOnlineWeights);
     $("online-reset-btn").addEventListener("click", resetOnlineWeights);
+
+    // Workspace mode switch & Autonomous Research Agent controls
+    $("mode-chat-btn").addEventListener("click", () => setWorkspaceMode("chat"));
+    $("mode-research-btn").addEventListener("click", () => setWorkspaceMode("research"));
+    document.querySelectorAll(".res-subtab").forEach((btn) => {
+      btn.addEventListener("click", () => setResearchSubtab(btn.dataset.subtab));
+    });
+    ["res-pack-select", "res-max-ep", "res-pause-sec", "res-max-depth", "res-opt3-after", "res-wd-every", "res-wd-drift", "res-auto-opt3", "res-heldout-check", "res-think-on"].forEach((id) => {
+      if (!$(id)) return;
+      $(id).addEventListener("input", () => { state.researchDirty = true; });
+      $(id).addEventListener("change", () => { state.researchDirty = true; });
+    });
+    $("res-pack-select").addEventListener("change", (e) => {
+      const chosen = (state.researchState?.seed_packs || []).find((p) => p.pack_id === e.target.value);
+      if (chosen && $("res-pack-desc")) {
+        $("res-pack-desc").textContent = chosen.description || "";
+      }
+    });
+    document.querySelectorAll(".res-src-cb").forEach((cb) => {
+      cb.addEventListener("change", () => { state.researchDirty = true; });
+    });
+    $("res-apply-cfg-btn").addEventListener("click", applyResearchConfig);
+    $("res-start-btn").addEventListener("click", async () => {
+      try {
+        const res = await api("/api/research/start", { method: "POST" });
+        state.researchState = res;
+        renderResearchState(res);
+        showToast("Autonomous research loop started");
+      } catch (err) {
+        showToast(err.message || "Failed to start research loop", true);
+      }
+    });
+    $("res-pause-btn").addEventListener("click", async () => {
+      try {
+        const res = await api("/api/research/pause", {
+          method: "POST",
+          body: JSON.stringify({ immediate: false }),
+        });
+        state.researchState = res;
+        renderResearchState(res);
+        showToast("Pausing after current episode");
+      } catch (err) {
+        showToast(err.message || "Failed to pause", true);
+      }
+    });
+    $("res-stop-now-btn").addEventListener("click", async () => {
+      try {
+        const res = await api("/api/research/pause", {
+          method: "POST",
+          body: JSON.stringify({ immediate: true }),
+        });
+        state.researchState = res;
+        renderResearchState(res);
+        showToast("Stopping active research step");
+      } catch (err) {
+        showToast(err.message || "Failed to stop step", true);
+      }
+    });
+    $("res-step-btn").addEventListener("click", async () => {
+      try {
+        const res = await api("/api/research/step", { method: "POST" });
+        state.researchState = res;
+        renderResearchState(res);
+        showToast("Running 1 autonomous research episode");
+      } catch (err) {
+        showToast(err.message || "Failed to run step", true);
+      }
+    });
+    $("res-watchdog-btn").addEventListener("click", async () => {
+      try {
+        const res = await api("/api/research/watchdog", { method: "POST" });
+        if (res.research) {
+          state.researchState = res.research;
+          renderResearchState(res.research);
+        }
+        const wd = res.watchdog_run || {};
+        const wdOutcome = wd.healthy ? "healthy" : wd.rolled_back ? "rolled back" : "drift alert (no rollback snapshot)";
+        showToast(`Watchdog: NLL ${wd.probe_nll} (drift ${wd.drift >= 0 ? "+" : ""}${wd.drift}) — ${wdOutcome}`, !wd.healthy);
+      } catch (err) {
+        showToast(err.message || "Watchdog failed", true);
+      }
+    });
+    $("res-export-btn").addEventListener("click", () => {
+      const pack = state.researchState?.config?.active_pack || "";
+      window.location.href = `/api/research/export${pack ? `?pack_id=${encodeURIComponent(pack)}` : ""}`;
+    });
+    $("res-add-seed-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const q = $("res-seed-input").value.trim();
+      if (q.length < 12) {
+        showToast("Enter a specific research question (at least 12 characters).", true);
+        return;
+      }
+      try {
+        const res = await api("/api/research/seeds", {
+          method: "POST",
+          body: JSON.stringify({ question: q }),
+        });
+        $("res-seed-input").value = "";
+        if (res.research) {
+          state.researchState = res.research;
+          renderResearchState(res.research);
+        }
+        showToast("Added specialized seed question to frontier");
+      } catch (err) {
+        showToast(err.message || "Failed to add seed", true);
+      }
+    });
+    $("res-frontier-list").addEventListener("click", async (e) => {
+      const btn = e.target.closest(".res-del-frontier");
+      if (!btn) return;
+      try {
+        await api(`/api/research/frontier/${encodeURIComponent(btn.dataset.fid)}`, { method: "DELETE" });
+        await loadResearchState();
+        showToast("Removed frontier item");
+      } catch (err) {
+        showToast(err.message || "Failed to remove item", true);
+      }
+    });
+    $("res-rollback-btn").addEventListener("click", async () => {
+      if (!window.confirm("Roll back online weights to the latest healthy snapshot?")) return;
+      try {
+        const res = await api("/api/research/rollback", { method: "POST", body: JSON.stringify({}) });
+        if (res.research) {
+          state.researchState = res.research;
+          renderResearchState(res.research);
+        }
+        await loadOnlineState();
+        showToast(`Rolled back online weights to ${res.snapshot_dir}`);
+      } catch (err) {
+        showToast(err.message || "Rollback failed", true);
+      }
+    });
+    $("res-snapshots-list").addEventListener("click", async (e) => {
+      const btn = e.target.closest(".res-snap-rb");
+      if (!btn) return;
+      const snap = btn.dataset.snap;
+      if (!window.confirm(`Restore online weights snapshot ${snap}?`)) return;
+      try {
+        const res = await api("/api/research/rollback", {
+          method: "POST",
+          body: JSON.stringify({ snapshot_dir: snap }),
+        });
+        if (res.research) {
+          state.researchState = res.research;
+          renderResearchState(res.research);
+        }
+        await loadOnlineState();
+        showToast(`Restored snapshot ${res.snapshot_dir}`);
+      } catch (err) {
+        showToast(err.message || "Restore failed", true);
+      }
+    });
+    $("res-reset-db-btn").addEventListener("click", async () => {
+      const pack = $("res-pack-select")?.value || state.researchState?.config?.active_pack || "";
+      if (!window.confirm(`Reset frontier, findings, and episodes for pack '${pack}' and re-seed it?`)) return;
+      try {
+        const res = await api("/api/research/reset", {
+          method: "POST",
+          body: JSON.stringify({ pack_id: pack || null, reseed: true }),
+        });
+        state.researchState = res;
+        state.researchDirty = false;
+        renderResearchState(res);
+        showToast("Reset and re-seeded active research pack");
+      } catch (err) {
+        showToast(err.message || "Reset failed", true);
+      }
+    });
 
     // Quick composer thinking toggle synced with chat settings checkbox AND persisted per conversation
     $("composer-think-btn").addEventListener("click", async () => {

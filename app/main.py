@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -18,6 +19,9 @@ from .auth import AuthManager
 from .config import Settings, load_settings
 from .db import ChatDB
 from .engine import BaseSixEyesEngine, GenerationParams, create_engine
+from .research_agent import AutonomousResearchAgent, ResearchBusyError, ResearchConfig
+from .research_db import ResearchDB
+from .research_seeds import get_seed_pack
 
 logging.basicConfig(
     level=logging.INFO,
@@ -106,6 +110,56 @@ class OnlineConfigPatchRequest(BaseModel):
     da_lr_max_scale: Optional[float] = Field(default=None, ge=1.0, le=5.0)
     auto_save_every: Optional[int] = Field(default=None, ge=0, le=1000)
     max_update_tokens: Optional[int] = Field(default=None, ge=64, le=2048)
+    extrinsic_weight: Optional[float] = Field(default=None, ge=0.0, le=2.0)
+    extrinsic_slot_gate: Optional[bool] = None
+    keep_rollback_snapshots: Optional[int] = Field(default=None, ge=1, le=20)
+
+
+class ResearchConfigPatchRequest(BaseModel):
+    active_pack: Optional[str] = None
+    enabled_sources: Optional[list[str]] = None
+    max_episodes_per_run: Optional[int] = Field(default=None, ge=0, le=10000)
+    pause_between_episodes_sec: Optional[float] = Field(default=None, ge=0.0, le=300.0)
+    auto_graduate_option3: Optional[bool] = None
+    option3_graduate_after_verified: Optional[int] = Field(default=None, ge=1, le=1000)
+    max_frontier_depth: Optional[int] = Field(default=None, ge=0, le=8)
+    max_followups_per_episode: Optional[int] = Field(default=None, ge=0, le=5)
+    evidence_max_chars: Optional[int] = Field(default=None, ge=300, le=4000)
+    max_answer_tokens: Optional[int] = Field(default=None, ge=64, le=2048)
+    thinking_budget: Optional[int] = Field(default=None, ge=16, le=2048)
+    enable_thinking: Optional[bool] = None
+    temperature: Optional[float] = Field(default=None, ge=0.0, le=2.0)
+    top_p: Optional[float] = Field(default=None, ge=0.05, le=1.0)
+    top_k: Optional[int] = Field(default=None, ge=1, le=500)
+    repetition_penalty: Optional[float] = Field(default=None, ge=1.0, le=2.0)
+    held_out_prediction_check: Optional[bool] = None
+    watchdog_every: Optional[int] = Field(default=None, ge=0, le=500)
+    watchdog_nll_max_drift: Optional[float] = Field(default=None, ge=0.05, le=5.0)
+    auto_pause_for_chat: Optional[bool] = None
+
+
+class AddResearchSeedRequest(BaseModel):
+    question: str = Field(..., min_length=12, max_length=600)
+    pack_id: Optional[str] = None
+    priority: float = Field(default=1.15, ge=0.05, le=5.0)
+
+
+class SelectResearchPackRequest(BaseModel):
+    pack_id: str = Field(..., min_length=1, max_length=80)
+    reseed: bool = False
+
+
+class ResearchPauseRequest(BaseModel):
+    immediate: bool = False
+
+
+class ResearchRollbackRequest(BaseModel):
+    snapshot_dir: Optional[str] = None
+
+
+class ResearchResetRequest(BaseModel):
+    pack_id: Optional[str] = None
+    reseed: bool = True
 
 
 def _auto_title(text: str) -> str:
@@ -120,17 +174,31 @@ def _auto_title(text: str) -> str:
 def create_app(settings: Optional[Settings] = None) -> FastAPI:
     cfg = settings or load_settings()
     db = ChatDB(cfg.db_path)
+    research_db = ResearchDB(cfg.research_db_path)
     auth = AuthManager(cfg)
     engine: BaseSixEyesEngine = create_engine(cfg)
 
     cancel_lock = threading.Lock()
     active_cancel: dict[str, Any] = {"event": None, "busy": False, "conv_id": None}
 
+    def _is_chat_busy() -> bool:
+        with cancel_lock:
+            return bool(active_cancel["busy"])
+
+    research_agent = AutonomousResearchAgent(
+        engine=engine,
+        db=research_db,
+        local_docs_dir=cfg.research_local_docs_dir,
+        is_chat_busy=_is_chat_busy,
+        initial_config=ResearchConfig(active_pack=cfg.default_research_pack),
+    )
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         logger.info(
-            "Starting SixEyes 9B5.1 web app (db=%s, mock=%s, auth_configured=%s)",
+            "Starting SixEyes 9B5.1 web app (db=%s, research_db=%s, mock=%s, auth_configured=%s)",
             cfg.db_path,
+            cfg.research_db_path,
             cfg.mock_model,
             auth.is_configured,
         )
@@ -140,10 +208,13 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             ev = active_cancel["event"]
             if ev is not None:
                 ev.set()
+        research_agent.stop_and_join(timeout=3.0)
 
-    app = FastAPI(title="SixEyes 9B5.1 Chat", lifespan=lifespan)
+    app = FastAPI(title="SixEyes 9B5.1 Autonomous Research & Chat", lifespan=lifespan)
     app.state.settings = cfg
     app.state.db = db
+    app.state.research_db = research_db
+    app.state.research_agent = research_agent
     app.state.auth = auth
     app.state.engine = engine
 
@@ -204,6 +275,14 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         st["defaults"] = default_gen_settings()
         st["hyperparams"] = engine.get_hyperparams()
         st["online"] = engine.get_online_state()
+        r_st = research_agent.get_status()
+        st["research"] = {
+            "state": r_st["state"],
+            "activity": r_st["activity"],
+            "active_pack": r_st["config"]["active_pack"],
+            "stats": r_st["stats"],
+            "last_error": r_st["last_error"],
+        }
         st["db_path"] = str(cfg.db_path)
         return st
 
@@ -231,17 +310,215 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
     @app.post("/api/online/save")
     def save_online_weights(_user: str = Depends(require_user)):
+        if _is_chat_busy() or research_agent.is_running():
+            raise HTTPException(
+                status_code=409,
+                detail="Wait for active chat or pause the autonomous research agent before saving weights.",
+            )
         try:
-            return engine.save_online_weights()
+            return engine.save_online_weights(tag="manual", healthy=True)
         except RuntimeError as exc:
             raise HTTPException(status_code=503, detail=str(exc))
 
     @app.post("/api/online/reset")
     def reset_online_weights(_user: str = Depends(require_user)):
+        if _is_chat_busy() or research_agent.is_running():
+            raise HTTPException(
+                status_code=409,
+                detail="Wait for active chat or pause the autonomous research agent before resetting weights.",
+            )
         try:
-            return engine.reset_online_weights()
+            out = engine.reset_online_weights()
+            research_db.delete_meta("watchdog_baseline_nll")
+            return out
         except RuntimeError as exc:
             raise HTTPException(status_code=503, detail=str(exc))
+
+    @app.get("/api/online/snapshots")
+    def list_online_snapshots(_user: str = Depends(require_user)):
+        return {"snapshots": engine.list_online_snapshots()}
+
+    @app.post("/api/online/rollback")
+    def rollback_online_weights(
+        body: Optional[ResearchRollbackRequest] = None,
+        _user: str = Depends(require_user),
+    ):
+        if _is_chat_busy() or research_agent.is_running():
+            raise HTTPException(
+                status_code=409,
+                detail="Wait for active chat or pause the autonomous research agent before rolling back weights.",
+            )
+        snap = body.snapshot_dir if body is not None else None
+        try:
+            return engine.rollback_online_weights(snap_name=snap)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc))
+
+    # ---------- Autonomous Research & Specialization Agent ----------
+    @app.get("/api/research")
+    def get_research_state(_user: str = Depends(require_user)):
+        return research_agent.get_status()
+
+    @app.post("/api/research/start")
+    def start_research(_user: str = Depends(require_user)):
+        try:
+            return research_agent.start()
+        except ResearchBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc))
+
+    @app.post("/api/research/pause")
+    def pause_research(
+        body: Optional[ResearchPauseRequest] = None,
+        _user: str = Depends(require_user),
+    ):
+        immediate = bool(body.immediate) if body is not None else False
+        return research_agent.pause(immediate=immediate)
+
+    @app.post("/api/research/step")
+    def step_research(_user: str = Depends(require_user)):
+        if _is_chat_busy():
+            raise HTTPException(status_code=409, detail="Chat generation is currently active.")
+        try:
+            return research_agent.run_single_episode_async()
+        except ResearchBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc))
+
+    @app.patch("/api/research/config")
+    def patch_research_config(
+        body: ResearchConfigPatchRequest,
+        _user: str = Depends(require_user),
+    ):
+        raw = body.model_dump()
+        updates = {k: raw[k] for k in body.model_fields_set}
+        for k, v in updates.items():
+            if v is None:
+                raise HTTPException(status_code=400, detail=f"{k} cannot be null")
+        try:
+            return research_agent.update_config(updates)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/research/seeds")
+    def add_research_seed(
+        body: AddResearchSeedRequest,
+        _user: str = Depends(require_user),
+    ):
+        try:
+            item = research_agent.add_seed_question(
+                body.question, pack_id=body.pack_id, priority=body.priority
+            )
+            return {"item": item, "research": research_agent.get_status()}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/research/pack")
+    def select_research_pack(
+        body: SelectResearchPackRequest,
+        _user: str = Depends(require_user),
+    ):
+        try:
+            return research_agent.load_seed_pack(body.pack_id, reseed=body.reseed)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.delete("/api/research/frontier/{item_id}")
+    def delete_research_frontier_item(
+        item_id: str,
+        _user: str = Depends(require_user),
+    ):
+        outcome = research_db.delete_frontier_item(item_id)
+        if outcome == "not_found":
+            raise HTTPException(status_code=404, detail="Frontier item not found")
+        if outcome == "active":
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot delete a frontier item while it is actively being researched.",
+            )
+        return {"deleted": True, "id": item_id}
+
+    @app.post("/api/research/watchdog")
+    def run_research_watchdog(_user: str = Depends(require_user)):
+        if _is_chat_busy() or research_agent.is_running():
+            raise HTTPException(
+                status_code=409,
+                detail="Wait for active chat or pause the autonomous research agent before triggering a manual watchdog check.",
+            )
+        st = engine.get_status()
+        if st["state"] != "ready":
+            raise HTTPException(status_code=503, detail=f"Model not ready yet ({st['state']})")
+        try:
+            rec = research_agent.run_watchdog_check()
+            return {"watchdog_run": rec, "research": research_agent.get_status()}
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+
+    @app.post("/api/research/rollback")
+    def rollback_from_research(
+        body: Optional[ResearchRollbackRequest] = None,
+        _user: str = Depends(require_user),
+    ):
+        if _is_chat_busy() or research_agent.is_running():
+            raise HTTPException(
+                status_code=409,
+                detail="Wait for active chat or pause the autonomous research agent before rolling back weights.",
+            )
+        snap = body.snapshot_dir if body is not None else None
+        try:
+            res = engine.rollback_online_weights(snap_name=snap)
+            return {**res, "research": research_agent.get_status()}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc))
+
+    @app.post("/api/research/reset")
+    def reset_research_db(
+        body: Optional[ResearchResetRequest] = None,
+        _user: str = Depends(require_user),
+    ):
+        if _is_chat_busy() or research_agent.is_running():
+            raise HTTPException(
+                status_code=409,
+                detail="Pause the autonomous research agent before resetting research state.",
+            )
+        pid = body.pack_id if body is not None else None
+        reseed = bool(body.reseed) if body is not None else True
+        if pid is not None:
+            try:
+                pid = get_seed_pack(pid).pack_id
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+        research_db.reset_all(pack_id=pid)
+        if reseed:
+            target_pid = pid or research_agent.cfg.active_pack
+            research_agent.load_seed_pack(target_pid, reseed=True, switch_active=False)
+        return research_agent.get_status()
+
+    @app.get("/api/research/export")
+    def export_research_notebook(
+        pack_id: Optional[str] = Query(default=None),
+        _user: str = Depends(require_user),
+    ):
+        clean_pack: Optional[str] = None
+        if pack_id is not None and pack_id.strip():
+            try:
+                clean_pack = get_seed_pack(pack_id).pack_id
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+        payload = research_db.export_notebook(pack_id=clean_pack)
+        ts = time.strftime("%Y%m%d-%H%M%S")
+        safe_tag = re.sub(r"[^a-zA-Z0-9_-]", "", clean_pack or "all") or "all"
+        fname = f"sixeyes-research-{safe_tag}-{ts}.json"
+        return JSONResponse(
+            content=payload,
+            headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+        )
 
     # ---------- Dynamic SixEyes NMDA / DEXAT Hyperparameters ----------
     @app.get("/api/hyperparams")
@@ -356,6 +633,9 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             if ev is not None:
                 ev.set()
                 return {"stopping": True}
+        if research_agent.is_running():
+            research_agent.cancel_active_step()
+            return {"stopping": True}
         return {"stopping": False}
 
     # ---------- Streaming Chat (SSE) ----------
@@ -379,10 +659,10 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
         cancel_event = threading.Event()
         with cancel_lock:
-            if active_cancel["busy"] or st.get("busy"):
+            if active_cancel["busy"]:
                 raise HTTPException(
                     status_code=409,
-                    detail="Model is currently generating another response. Please wait or click Stop.",
+                    detail="Model is currently generating another chat response. Please wait or click Stop.",
                 )
             active_cancel["busy"] = True
             active_cancel["conv_id"] = conv_id
@@ -390,6 +670,19 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
         stream_started = False
         try:
+            # If the autonomous research agent holds the GPU lock and auto_pause_for_chat is enabled,
+            # preempt the active research step cooperatively and wait briefly for _gen_lock to clear.
+            if st.get("busy") and research_agent.is_running() and research_agent.cfg.auto_pause_for_chat:
+                research_agent.cancel_active_step()
+                for _ in range(30):
+                    if not engine.get_status().get("busy"):
+                        break
+                    await asyncio.sleep(0.1)
+            if engine.get_status().get("busy"):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Model is busy running an autonomous research step. Pause the Research Agent or retry in a moment.",
+                )
             if body.system_prompt is not None and body.system_prompt != conv["system_prompt"]:
                 db.update_conversation(conv_id, system_prompt=body.system_prompt)
                 conv["system_prompt"] = body.system_prompt
@@ -465,22 +758,27 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             loop = asyncio.get_running_loop()
             queue: asyncio.Queue[Optional[dict[str, Any]]] = asyncio.Queue()
 
+            def _safe_enqueue(item: Optional[dict[str, Any]]) -> None:
+                try:
+                    if not loop.is_closed():
+                        loop.call_soon_threadsafe(queue.put_nowait, item)
+                except RuntimeError:
+                    pass
+
             def worker() -> None:
                 try:
                     for event in engine.generate_stream(prompt_messages, params, cancel_event, conv_id=conv_id):
-                        loop.call_soon_threadsafe(queue.put_nowait, event)
+                        _safe_enqueue(event)
                 except Exception as exc:
                     logger.exception("Generation error")
-                    loop.call_soon_threadsafe(
-                        queue.put_nowait, {"type": "error", "error": str(exc)}
-                    )
+                    _safe_enqueue({"type": "error", "error": str(exc)})
                 finally:
                     with cancel_lock:
                         if active_cancel["event"] is cancel_event:
                             active_cancel["busy"] = False
                             active_cancel["conv_id"] = None
                             active_cancel["event"] = None
-                    loop.call_soon_threadsafe(queue.put_nowait, None)
+                    _safe_enqueue(None)
 
             threading.Thread(target=worker, name="sixeyes-gen", daemon=True).start()
             stream_started = True

@@ -193,8 +193,32 @@ pill should read "Ready · ~37-41 GB", NOT "Ready (Mock)"):
   nvidia-smi
 
 Recommended UI chat settings (⚙ Hyperparams -> Chat):
-  - Repetition penalty: 1.15 (prevents verbatim repetition loops)
-  - Think toggle:       Off (checkpoint was distilled on FineWeb-Edu prose)
+  - Repetition penalty: 1.15-1.20 (prevents verbatim repetition loops)
+  - Think toggle:       On for structured research episodes; Off/On as desired for chat
   - Online RL tab:      Use "Save Online Weights" to persist updates to
                         /workspace/online_weights/SixEyes-9B5.1-online, or
                         "Reset to Original" to reload clean base checkpoint weights.
+
+
+--------------------------------------------------------------------------------
+8. Autonomous Research & Continual Specialization Loop
+--------------------------------------------------------------------------------
+Webapp UI:
+  - Click "Research Agent" in the top-left workspace switcher.
+  - Pick one of the 6 specialized field seed packs (e.g. bio-continual-learning,
+    mechanistic-interpretability, gpu-systems-and-kernels), toggle active sources
+    (Wikipedia, arXiv, Web Search, Local Docs, Python Sandbox), and click
+    "Step (1 Episode)" or "Start Autonomous Loop".
+  - Optional: drop local PDFs/Markdown/notes into /workspace/research_docs
+    (override via RESEARCH_LOCAL_DOCS_DIR).
+  - Research state persists to /workspace/data/research.db (RESEARCH_DB_PATH).
+
+Headless CLI (pause the webapp research loop first before running):
+  python3 /workspace/ng-video-lecture/SixEyes/webapp/scripts/run_research_loop.py \
+    --pack bio-continual-learning \
+    --sources wiki,arxiv,search,local,python \
+    --episodes 20 \
+    --watchdog-every 10
+
+Full technical math, security boundaries, watchdog rollback & API reference:
+  See docs/AUTONOMOUS_RESEARCH_AGENT.md

@@ -53,6 +53,9 @@ class OnlineRLConfig:
     da_lr_max_scale: float = 2.0
     auto_save_every: int = 5
     max_update_tokens: int = 512
+    extrinsic_weight: float = 0.6  # Weight for extrinsic verifier reward r_ext in [-1, 1] when provided
+    extrinsic_slot_gate: bool = True  # Option 3: gate slot_protect_score bonus by max(0, r_ext) when r_ext is set
+    keep_rollback_snapshots: int = 3  # Retain up to N recent snap_* dirs for watchdog rollback
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -76,6 +79,8 @@ class OnlineRLConfig:
             d["online_ntp_enabled"] = bool(updates["online_ntp_enabled"])
         if "ntp_signal_gated" in updates and updates["ntp_signal_gated"] is not None:
             d["ntp_signal_gated"] = bool(updates["ntp_signal_gated"])
+        if "extrinsic_slot_gate" in updates and updates["extrinsic_slot_gate"] is not None:
+            d["extrinsic_slot_gate"] = bool(updates["extrinsic_slot_gate"])
         if "da_ratio_override" in updates:
             raw_r = updates["da_ratio_override"]
             if raw_r is None:
@@ -101,6 +106,7 @@ class OnlineRLConfig:
             "gamma_5ht": (0.1, 0.999),
             "da_lr_min_scale": (0.1, 1.0),
             "da_lr_max_scale": (1.0, 5.0),
+            "extrinsic_weight": (0.0, 2.0),
         }
         for k, (lo, hi) in float_bounds.items():
             if k in updates and updates[k] is not None:
@@ -112,6 +118,7 @@ class OnlineRLConfig:
             "max_protected_slots": (0, 448),
             "auto_save_every": (0, 1000),
             "max_update_tokens": (64, 2048),
+            "keep_rollback_snapshots": (1, 20),
         }
         for k, (lo, hi) in int_bounds.items():
             if k in updates and updates[k] is not None:
@@ -292,6 +299,7 @@ class OnlineRLManager:
             "r_da": 0.0,
             "r_5ht": 0.0,
             "r_int": 0.0,
+            "r_ext": None,
             "ntp_gate": 1.0,
             "ntp_loss": 0.0,
             "rl_loss": 0.0,
@@ -414,6 +422,7 @@ class OnlineRLManager:
             "a1": a1,
             "ref_lp": clean_ref,
             "step_t": int(entry.get("step_t", 0)),
+            "allow_ntp": bool(entry.get("allow_ntp", True)),
         }
 
     def clear_pending_turn(self, conv_id: Optional[str] = None, *, deleted: bool = False) -> None:
@@ -467,7 +476,7 @@ class OnlineRLManager:
         return all((snap_dir / f"layer{int(l):02d}_online.pt").is_file() for l in layers)
 
     @_NO_GRAD
-    def try_load_online_weights(self) -> bool:
+    def try_load_online_weights(self, *, preserve_config: bool = False) -> bool:
         """Load saved online weights if valid; on any corruption/mismatch fall back cleanly to original weights."""
         if not self.has_saved_online_weights():
             self.weights_source = "original"
@@ -501,7 +510,7 @@ class OnlineRLManager:
                     self.critic.load_state_dict(rs["critic"])
                 except Exception as exc:
                     logger.warning("Could not restore online critic state (%s); starting fresh critic", exc)
-            if "config" in rs and isinstance(rs["config"], dict):
+            if (not preserve_config) and "config" in rs and isinstance(rs["config"], dict):
                 try:
                     self.cfg = self.cfg.validated_update(rs["config"])
                 except Exception:
@@ -561,11 +570,142 @@ class OnlineRLManager:
         )
         return True
 
+    def list_snapshots(self) -> list[dict[str, Any]]:
+        """List valid versioned online snapshots available for inspection or rollback (newest first)."""
+        if not self.online_dir.is_dir():
+            return []
+        active_snap = None
+        meta_path = self._meta_path()
+        if meta_path.is_file():
+            try:
+                active_snap = json.loads(meta_path.read_text(encoding="utf-8")).get("snapshot_dir")
+            except Exception:
+                active_snap = None
+        layers = self._active_layers()
+        out: list[dict[str, Any]] = []
+        for child in self.online_dir.iterdir():
+            if not (child.is_dir() and child.name.startswith("snap_")):
+                continue
+            if not all((child / f"layer{int(l):02d}_online.pt").is_file() for l in layers):
+                continue
+            smeta_path = child / "snap_meta.json"
+            info: dict[str, Any] = {}
+            if smeta_path.is_file():
+                try:
+                    info = json.loads(smeta_path.read_text(encoding="utf-8"))
+                except Exception:
+                    info = {}
+            out.append(
+                {
+                    "snapshot_dir": child.name,
+                    "online_steps": int(info.get("online_steps", 0)),
+                    "saved_at": float(info.get("saved_at", child.stat().st_mtime)),
+                    "rl_mode": str(info.get("rl_mode", self.cfg.rl_mode)),
+                    "healthy": bool(info.get("healthy", True)),
+                    "tag": str(info.get("tag", "auto")),
+                    "active": child.name == active_snap,
+                }
+            )
+        out.sort(key=lambda x: (x["saved_at"], x["snapshot_dir"]), reverse=True)
+        return out
+
+    def _mark_snapshot_unhealthy(self, snap_name: str) -> None:
+        smeta_path = self.online_dir / snap_name / "snap_meta.json"
+        if not smeta_path.is_file():
+            return
+        try:
+            info = json.loads(smeta_path.read_text(encoding="utf-8"))
+            info["healthy"] = False
+            info["invalidated_at"] = time.time()
+            _atomic_json_write(info, smeta_path)
+        except Exception:
+            pass
+
     @_NO_GRAD
-    def save_online_weights(self) -> dict[str, Any]:
+    def rollback_to_snapshot(
+        self,
+        snap_name: Optional[str] = None,
+        *,
+        preserve_config: bool = True,
+        mark_active_unhealthy: bool = True,
+    ) -> dict[str, Any]:
+        """Atomically roll back live online weights & RL state to a previous verified snapshot."""
+        snaps = self.list_snapshots()
+        if not snaps:
+            raise RuntimeError("No saved online snapshots available to roll back to.")
+        active_snap = next((s for s in snaps if s["active"]), None)
+        target: Optional[dict[str, Any]] = None
+        if snap_name:
+            for s in snaps:
+                if s["snapshot_dir"] == snap_name:
+                    target = s
+                    break
+            if target is None:
+                raise ValueError(f"Snapshot not found or incomplete: {snap_name}")
+        else:
+            # If live weights have unsaved drifted steps ahead of a healthy active snapshot, restore that active healthy snapshot directly.
+            if active_snap is not None and active_snap["healthy"] and self.unsaved_steps > 0:
+                target = active_snap
+            else:
+                cur_step = active_snap["online_steps"] if active_snap is not None else self.online_steps
+                older_healthy = [
+                    s for s in snaps
+                    if (not s["active"]) and s["healthy"] and int(s["online_steps"]) <= int(cur_step)
+                ]
+                any_healthy = [s for s in snaps if s["healthy"] and not s["active"]]
+                active_healthy = [s for s in snaps if s["healthy"]]
+                target = (older_healthy or any_healthy or active_healthy or snaps)[0]
+
+        snap_dir_name = target["snapshot_dir"]
+        snap_dir = self.online_dir / snap_dir_name
+        layers = self._active_layers()
+        # Validate ALL layer payloads on CPU BEFORE mutating online_meta.json or GPU state
+        for l in layers:
+            lp = snap_dir / f"layer{int(l):02d}_online.pt"
+            if not lp.is_file():
+                raise RuntimeError(f"Target snapshot {snap_dir_name} is missing {lp.name}")
+            d = torch.load(str(lp), map_location="cpu", weights_only=False)
+            if not isinstance(d, dict) or "linear1.weight_gat" not in d or "linear2.weight_gat" not in d:
+                raise RuntimeError(f"Target snapshot {snap_dir_name} has corrupt payload in {lp.name}")
+            del d
+
+        # Prevent rollback ping-pong: mark the failed active snapshot unhealthy if rolling back away from it
+        if mark_active_unhealthy and active_snap is not None and active_snap["snapshot_dir"] != snap_dir_name:
+            self._mark_snapshot_unhealthy(active_snap["snapshot_dir"])
+
+        meta = {
+            "format": "sixeyes-online-v2",
+            "snapshot_dir": snap_dir_name,
+            "base_repo": self.base_repo,
+            "checkpoint_repo": self.checkpoint_repo,
+            "layers": layers,
+            "stream_idx": self.stream_idx,
+            "online_steps": int(target["online_steps"]),
+            "rl_mode": self.cfg.rl_mode if preserve_config else target["rl_mode"],
+            "online_ntp_enabled": self.cfg.online_ntp_enabled,
+            "saved_at": float(target["saved_at"]),
+            "rolled_back_at": time.time(),
+            "healthy": bool(target["healthy"]),
+            "tag": target.get("tag", "rollback"),
+        }
+        _atomic_json_write(meta, self._meta_path())
+        if not self.try_load_online_weights(preserve_config=preserve_config):
+            raise RuntimeError(f"Failed to reload snapshot {snap_dir_name}")
+        self.clear_pending_turn(None)
+        logger.warning("Rolled back online weights to snapshot %s (step=%d)", snap_dir_name, self.online_steps)
+        return {
+            "snapshot_dir": snap_dir_name,
+            "online_steps": self.online_steps,
+            "online": self.get_state(),
+        }
+
+    @_NO_GRAD
+    def save_online_weights(self, *, tag: str = "auto", healthy: Optional[bool] = None) -> dict[str, Any]:
         """Atomically save mutable online weights + RL state into a versioned snapshot subdir (original checkpoint untouched)."""
         t0 = time.time()
         self.online_dir.mkdir(parents=True, exist_ok=True)
+        # Only explicitly verified saves (watchdog/manual) default to healthy=True; periodic auto-saves default False
+        is_healthy = bool(healthy) if healthy is not None else (str(tag) in ("watchdog_healthy", "watchdog_baseline", "manual"))
         snap_name = f"snap_{int(self.online_steps):06d}_{int(t0 * 1000)}"
         snap_dir = self.online_dir / snap_name
         snap_dir.mkdir(parents=True, exist_ok=True)
@@ -594,6 +734,15 @@ class OnlineRLManager:
         _atomic_torch_save(rl_state, snap_dir / "rl_state.pt")
 
         now = time.time()
+        snap_meta = {
+            "snapshot_dir": snap_name,
+            "online_steps": int(self.online_steps),
+            "rl_mode": self.cfg.rl_mode,
+            "saved_at": now,
+            "healthy": is_healthy,
+            "tag": str(tag or "auto"),
+        }
+        _atomic_json_write(snap_meta, snap_dir / "snap_meta.json")
         meta = {
             "format": "sixeyes-online-v2",
             "snapshot_dir": snap_name,
@@ -606,11 +755,25 @@ class OnlineRLManager:
             "online_ntp_enabled": self.cfg.online_ntp_enabled,
             "saved_at": now,
             "elapsed_sec": round(now - t0, 2),
+            "healthy": is_healthy,
+            "tag": str(tag or "auto"),
         }
-        # Commit new snapshot atomically via online_meta.json, then prune superseded snapshots/legacy root files
+        # Commit new snapshot atomically via online_meta.json, then retain up to keep_rollback_snapshots valid snapshots
+        # PLUS always pin the newest verified healthy snapshot so periodic auto-saves cannot evict it!
         _atomic_json_write(meta, self._meta_path())
+        keep_n = max(1, int(self.cfg.keep_rollback_snapshots))
+        valid_snaps = self.list_snapshots()
+        keep_names = {snap_name}
+        for s in valid_snaps:
+            if len(keep_names) >= keep_n:
+                break
+            keep_names.add(s["snapshot_dir"])
+        for s in valid_snaps:
+            if s["healthy"]:
+                keep_names.add(s["snapshot_dir"])
+                break
         for child in list(self.online_dir.iterdir()):
-            if child.name in ("online_meta.json", snap_name):
+            if child.name == "online_meta.json" or child.name in keep_names:
                 continue
             try:
                 if child.is_dir() and child.name.startswith("snap_"):
@@ -622,7 +785,7 @@ class OnlineRLManager:
         self.unsaved_steps = 0
         self.last_saved_at = now
         self.weights_source = "online"
-        logger.info("Saved online weights to %s in %.2fs (step=%d)", snap_dir, now - t0, self.online_steps)
+        logger.info("Saved online weights to %s in %.2fs (step=%d, tag=%s, healthy=%s)", snap_dir, now - t0, self.online_steps, tag, is_healthy)
         return self.get_state()
 
     @_NO_GRAD
@@ -666,6 +829,7 @@ class OnlineRLManager:
             "r_da": 0.0,
             "r_5ht": 0.0,
             "r_int": 0.0,
+            "r_ext": None,
             "ntp_gate": 1.0,
             "ntp_loss": 0.0,
             "rl_loss": 0.0,
@@ -694,6 +858,7 @@ class OnlineRLManager:
         w_5ht: float = 0.5,
         decay: float = 0.98,
         build_mask: bool = True,
+        r_ext: Optional[float] = None,
     ) -> float:
         """Option 3: update per-slot consolidation EMA using single-step firing delta & optionally build protection masks."""
         max_prot = max(0, int(self.cfg.max_protected_slots))
@@ -704,7 +869,11 @@ class OnlineRLManager:
             return 0.0
         # Weight 5-HT consolidation bonus by 2*w_5ht (1.0x at balanced 0.5, 0.0x when manual DA=100%/5-HT=0%)
         ht_scale = max(0.0, min(2.0, 2.0 * float(w_5ht)))
-        bonus = float(r_5ht) * ht_scale * (0.5 + 0.5 / (1.0 + math.exp(-max(-10.0, min(10.0, v_5ht_mean)))))
+        ext_gate = 1.0
+        if r_ext is not None and self.cfg.extrinsic_slot_gate:
+            # Only verified positive-r_ext trajectories consolidate into protected slots
+            ext_gate = max(0.0, min(1.0, float(r_ext)))
+        bonus = float(r_5ht) * ht_scale * ext_gate * (0.5 + 0.5 / (1.0 + math.exp(-max(-10.0, min(10.0, v_5ht_mean)))))
         total_prot = 0.0
         n_layers = 0
         with torch.no_grad():
@@ -750,6 +919,9 @@ class OnlineRLManager:
         w_5ht: float,
         loss_scale: float = 1.0,
         update_critic: bool = True,
+        r_ext: Optional[float] = None,
+        baseline_scale_da: float = 1.0,
+        baseline_scale_5ht: float = 1.0,
     ) -> tuple[torch.Tensor, torch.Tensor, float, float]:
         """Compute Option 2 or Option 3 RL policy-gradient + KL anchor + optional critic MSE losses."""
         a_len = a_nll.numel()
@@ -770,9 +942,9 @@ class OnlineRLManager:
         if self.cfg.rl_mode == "option3":
             ret_da = _discounted_returns(r_da, a_len, self.cfg.gamma_da, self.dev)
             ret_5ht = _discounted_returns(r_5ht, a_len, self.cfg.gamma_5ht, self.dev)
-            adv_da = ret_da - v_da_pred.detach()
-            adv_5ht = ret_5ht - v_5ht_pred.detach()
-            adv = w_da * adv_da + w_5ht * adv_5ht
+            adv_da = ret_da - float(baseline_scale_da) * v_da_pred.detach()
+            adv_5ht = ret_5ht - float(baseline_scale_5ht) * v_5ht_pred.detach()
+            adv_int = w_da * adv_da + w_5ht * adv_5ht
             if update_critic:
                 loss_critic = 0.5 * (
                     F.mse_loss(v_da_pred, ret_da) + F.mse_loss(v_5ht_pred, ret_5ht)
@@ -788,30 +960,37 @@ class OnlineRLManager:
             # Option 2: single combined homeostatic value head (v_da)
             r_int = w_da * r_da + w_5ht * r_5ht
             ret_int = _discounted_returns(r_int, a_len, 0.95, self.dev)
-            adv = ret_int - v_da_pred.detach()
+            b_scale = float(w_da * baseline_scale_da + w_5ht * baseline_scale_5ht)
+            adv_int = ret_int - b_scale * v_da_pred.detach()
             if update_critic:
                 loss_critic = 0.5 * F.mse_loss(v_da_pred, ret_int)
 
-        # Critic baseline centers advantages directly (no per-trajectory whitening that would erase R - V sign)
-        adv = adv.clamp(-2.0, 2.0)
+        # Scale intrinsic advantage by intrinsic_cap independently of extrinsic_weight so intrinsic_cap=0
+        # never zeroes out verifiable extrinsic RL gradients.
+        adv_scaled = adv_int.clamp(-2.0, 2.0) * float(self.cfg.intrinsic_cap)
+
+        # Optional extrinsic verifier shaping (autonomous research mode): blends verifiable outcome r_ext in [-1, 1]
+        # with near-uniform gamma=0.995 so VERDICT & DIRECT_RESULT tokens receive full credit without tail attenuation.
+        if r_ext is not None and float(self.cfg.extrinsic_weight) > 0.0:
+            r_ext_clamped = max(-1.0, min(1.0, float(r_ext)))
+            ret_ext = _discounted_returns(r_ext_clamped, a_len, 0.995, self.dev)
+            adv_scaled = (adv_scaled + float(self.cfg.extrinsic_weight) * ret_ext).clamp(-2.5, 2.5)
 
         # Trust-region KL anchor against pre-update generation logprobs (ignore forced NaN tokens)
         if ref_lp_t is not None and ref_lp_t.numel() == a_len:
             finite_mask = torch.isfinite(ref_lp_t)
             if finite_mask.any():
                 kl_pen = (logp_asst[finite_mask] - ref_lp_t[finite_mask]).pow(2).mean()
-                pg_term = -(adv.detach()[finite_mask] * logp_asst[finite_mask]).mean()
+                pg_term = -(adv_scaled.detach()[finite_mask] * logp_asst[finite_mask]).mean()
             else:
                 kl_pen = zero
                 pg_term = zero
         else:
             kl_pen = zero
-            pg_term = -(adv.detach() * logp_asst).mean()
+            pg_term = -(adv_scaled.detach() * logp_asst).mean()
 
         if pg_term.requires_grad or kl_pen.requires_grad:
-            loss_rl = float(loss_scale) * (
-                pg_term * float(self.cfg.intrinsic_cap) + float(self.cfg.kl_anchor_weight) * kl_pen
-            )
+            loss_rl = float(loss_scale) * (pg_term + float(self.cfg.kl_anchor_weight) * kl_pen)
         else:
             loss_rl = zero
         if update_critic and loss_critic.requires_grad:
@@ -826,16 +1005,28 @@ class OnlineRLManager:
         asst_span: tuple[int, int],
         ref_asst_logprobs: Optional[list[float]] = None,
         conv_id: str = "default",
+        r_ext: Optional[float] = None,
+        skip_ntp: bool = False,
+        consolidate_slots: bool = True,
     ) -> Optional[dict[str, Any]]:
         """
         Execute one online update pass after a completed chat turn, plus t+1 delayed evaluation
         of the prior turn's chat trajectory and incoming information inside the same conversation.
         - Unified DA/5-HT signal (r_int = w_da * r_da + w_5ht * r_5ht) drives RL, Signal-Gated NTP,
           and Option 3 slot protection in lockstep.
-        - Online NTP operates strictly on incoming external user tokens (`user_span`).
+        - Optional extrinsic verifier score `r_ext` in [-1, 1] shapes RL advantage and Option 3 slot
+          consolidation toward verified, coherent direct outputs without corrupting intrinsic critics.
+        - Online NTP operates strictly on incoming external user tokens (`user_span`) unless `skip_ntp=True`.
+        - Set `consolidate_slots=False` on intermediate unverified action turns so Option 3 slot protection
+          defers consolidation until Pass B evaluates the verified outcome.
         """
         do_rl = self.cfg.rl_mode in ("option2", "option3")
-        do_ntp = bool(self.cfg.online_ntp_enabled and self.cfg.ntp_loss_weight > 0.0)
+        do_ntp = bool((not skip_ntp) and self.cfg.online_ntp_enabled and self.cfg.ntp_loss_weight > 0.0)
+        r_ext_val: Optional[float] = None
+        if r_ext is not None:
+            fv = float(r_ext)
+            if math.isfinite(fv):
+                r_ext_val = max(-1.0, min(1.0, fv))
         if not do_rl and not do_ntp:
             return None
         if self.optimizer is None or len(full_ids) < 4:
@@ -843,9 +1034,12 @@ class OnlineRLManager:
 
         conv_key = str(conv_id or "default")
         t0 = time.time()
-        # Window selection that preserves user_span for Online NTP even on long thinking/answer replies:
-        # 1. Trim old conversation history before user_span first (keeping up to 64 tokens of pre-user context).
-        # 2. If user + assistant still exceeds max_len, keep user_span (up to max_len // 2) + assistant prefix up to max_len.
+        # Window selection balancing external user_span (Online NTP) AND the tail of asst_span (visible answer):
+        # 1. Trim old conversation history before user_span first (keeping up to 32 tokens of pre-user context).
+        # 2. When both do_ntp and do_rl are active and user+asst > max_len, keep the tail of the sequence
+        #    so the visible verified answer tokens are ALWAYS inside asst_span, while preserving at least
+        #    a substantial prefix of user_span if possible; if user_span alone would crowd out >50% of the window,
+        #    anchor from the end of full_ids so the verified answer is never dropped!
         max_len = max(64, int(self.cfg.max_update_tokens))
         n_full = len(full_ids)
         u_orig0, u_orig1 = max(0, user_span[0]), min(n_full, user_span[1])
@@ -853,17 +1047,26 @@ class OnlineRLManager:
         if n_full <= max_len:
             win_start, win_end = 0, n_full
         elif do_ntp and u_orig1 > u_orig0:
-            pref_ctx = min(64, u_orig0)
-            win_start = max(0, u_orig0 - pref_ctx)
-            if (n_full - win_start) > max_len:
-                if (u_orig1 - win_start) <= (max_len - 32):
-                    win_end = win_start + max_len
-                else:
-                    win_start = max(0, u_orig1 - (max_len // 2))
-                    win_end = min(n_full, win_start + max_len)
-            else:
+            if do_rl and a_orig1 > a_orig0:
+                # Guarantee visible answer tail is kept (never truncate away VERDICT/DIRECT_RESULT under <think>)
                 win_end = n_full
                 win_start = max(0, win_end - max_len)
+                if win_start > u_orig0 and (u_orig1 - win_start) < min(64, u_orig1 - u_orig0):
+                    # Assistant reply alone exceeded max_len; keep >=128 tokens of user evidence + answer tail
+                    win_start = max(0, u_orig1 - min(192, u_orig1 - u_orig0))
+                    win_end = min(n_full, win_start + max_len)
+            else:
+                pref_ctx = min(64, u_orig0)
+                win_start = max(0, u_orig0 - pref_ctx)
+                if (n_full - win_start) > max_len:
+                    if (u_orig1 - win_start) <= (max_len - 32):
+                        win_end = win_start + max_len
+                    else:
+                        win_start = max(0, u_orig1 - (max_len // 2))
+                        win_end = min(n_full, win_start + max_len)
+                else:
+                    win_end = n_full
+                    win_start = max(0, win_end - max_len)
         else:
             win_end = n_full
             win_start = max(0, n_full - max_len)
@@ -937,6 +1140,7 @@ class OnlineRLManager:
                 i1 = min(i0 + chunk_sz, T)
                 logits_c = self.lm_head(hs[i0:i1]).float()
                 nll_chunks.append(F.cross_entropy(logits_c, tgt[i0:i1], reduction="none"))
+                del logits_c
             nll = torch.cat(nll_chunks, dim=0)  # (T,)
 
             # Read passive native SixEyes gate-open telemetry across all 32 layers
@@ -948,11 +1152,11 @@ class OnlineRLManager:
                     open_vals.append(float(st[0] / st[1]))
             open_mean = sum(open_vals) / len(open_vals) if open_vals else float(self.cfg.open_target)
 
-            # ---- 1. Measure external user surprisal & compression progress ----
+            # ---- 1. Measure external user surprisal & compression progress (skip internal scaffold prompts) ----
             u_nll: Optional[torch.Tensor] = None
             user_surprisal = 0.0
             lp_progress = 0.0
-            if u1 > u0:
+            if (not skip_ntp) and u1 > u0:
                 u_nll_cand = nll[max(0, u0 - 1) : min(T, u1 - 1)]
                 if u_nll_cand.numel() > 0:
                     u_nll = u_nll_cand
@@ -1015,6 +1219,7 @@ class OnlineRLManager:
             loss_critic = torch.zeros((), dtype=torch.float32, device=self.dev)
             da_lr_scale = 1.0
             v_5ht_mean = 0.0
+            a_hs: Optional[torch.Tensor] = None
             if has_asst and a_nll_full.numel() > 0:
                 a_hs = hs[max(0, a0 - 1) : min(T, a1 - 1)]
                 loss_rl, loss_critic, da_lr_scale, v_5ht_mean = self._compute_rl_losses(
@@ -1027,6 +1232,7 @@ class OnlineRLManager:
                     w_5ht=new_w_5ht,
                     loss_scale=1.0,
                     update_critic=True,
+                    r_ext=r_ext_val,
                 )
 
             model_has_grad = bool(loss_rl.requires_grad or loss_ntp.requires_grad)
@@ -1062,9 +1268,15 @@ class OnlineRLManager:
                     br.clear_eval_caches()
                     br.commit_ckpt_step()
 
-                if self.cfg.rl_mode == "option3":
+                if self.cfg.rl_mode == "option3" and consolidate_slots:
                     prot_mean = self._update_option3_slot_protection(
-                        r_5ht, v_5ht_mean, prev_used=prev_used, w_5ht=new_w_5ht, decay=0.98, build_mask=True
+                        r_5ht,
+                        v_5ht_mean,
+                        prev_used=prev_used,
+                        w_5ht=new_w_5ht,
+                        decay=0.98,
+                        build_mask=True,
+                        r_ext=r_ext_val,
                     )
                 else:
                     for l in layers:
@@ -1095,9 +1307,10 @@ class OnlineRLManager:
             loss_rl_val = float(loss_rl.detach().item())
             loss_critic_val = float(loss_critic.detach().item())
 
-            # Drop Turn t+1 graph tensors & commit Pass A bookkeeping immediately (exception-isolated from Pass B)
-            del out, hs, nll, nll_chunks, u_nll, a_nll_full, inp, tgt
+            # Drop Turn t+1 graph tensors & prev_used (~403 MB) BEFORE Pass B allocates its own tensors
+            del out, hs, a_hs, nll, nll_chunks, u_nll, a_nll_full, inp, tgt
             del total_loss, loss_rl, loss_critic, loss_ntp
+            prev_used = None
 
             step_ok = True
             self.online_steps += 1
@@ -1125,15 +1338,24 @@ class OnlineRLManager:
                 pu0, pu1 = prev_turn["u0"], prev_turn["u1"]
                 pa0, pa1 = prev_turn["a0"], prev_turn["a1"]
                 p_ref_lp = prev_turn["ref_lp"]
-                p_has_user = do_ntp and (pu1 > pu0) and (pu1 <= len(p_seq)) and eff_ntp_mult > 1e-8
+                p_has_user = (
+                    bool(self.cfg.online_ntp_enabled and self.cfg.ntp_loss_weight > 0.0)
+                    and bool(prev_turn.get("allow_ntp", True))
+                    and (pu1 > pu0)
+                    and (pu1 <= len(p_seq))
+                    and eff_ntp_mult > 1e-8
+                )
                 p_has_asst = do_rl and (pa1 > pa0) and (pa1 <= len(p_seq))
                 if len(p_seq) >= 4 and (p_has_user or p_has_asst):
                     p_step_ok = False
+                    p_inp = p_tgt = p_out = p_hs = p_chunks = p_nll = None
+                    t1_loss_ntp = t1_loss_rl = t1_total = p_a_nll = p_a_hs = p_ref_t = None
+                    prev_used_t1: Optional[dict[int, torch.Tensor]] = None
                     try:
                         p_inp = torch.tensor([p_seq[:-1]], dtype=torch.long, device=self.dev)
                         p_tgt = torch.tensor(p_seq[1:], dtype=torch.long, device=self.dev)
                         p_T = p_inp.size(1)
-                        prev_used_t1: Optional[dict[int, torch.Tensor]] = (
+                        prev_used_t1 = (
                             {l: self.slots[l].branch.used1.clone() for l in layers}
                             if self.cfg.rl_mode == "option3"
                             else None
@@ -1164,9 +1386,11 @@ class OnlineRLManager:
 
                         t1_loss_rl = torch.zeros((), dtype=torch.float32, device=self.dev)
                         t1_v_5ht = 0.0
+                        t1_da_lr_scale = 1.0
                         # Inter-turn discounting: tonic 5-HT (0.98) carries stronger cross-turn credit than phasic DA (0.85)
                         r_da_t1 = r_da * float(self.cfg.gamma_da)
                         r_5ht_t1 = r_5ht * float(self.cfg.gamma_5ht)
+                        r_ext_t1 = (r_ext_val * 0.95) if r_ext_val is not None else None
                         if p_has_asst:
                             p_a_nll = p_nll[max(0, pa0 - 1) : min(p_T, pa1 - 1)]
                             p_a_hs = p_hs[max(0, pa0 - 1) : min(p_T, pa1 - 1)]
@@ -1175,8 +1399,8 @@ class OnlineRLManager:
                                 if (p_ref_lp is not None and len(p_ref_lp) == p_a_nll.numel())
                                 else None
                             )
-                            # Read-only critic baseline in Pass B (update_critic=False avoids conflicting Turn t vs t+1 MSE targets)
-                            t1_loss_rl, _, _, t1_v_5ht = self._compute_rl_losses(
+                            # Read-only critic baseline scaled by inter-turn discount (eliminates systematic negative bias!)
+                            t1_loss_rl, _, t1_da_lr_scale, t1_v_5ht = self._compute_rl_losses(
                                 a_nll=p_a_nll,
                                 a_hs=p_a_hs,
                                 ref_lp_t=p_ref_t,
@@ -1186,12 +1410,15 @@ class OnlineRLManager:
                                 w_5ht=new_w_5ht,
                                 loss_scale=1.0,
                                 update_critic=False,
+                                r_ext=r_ext_t1,
+                                baseline_scale_da=float(self.cfg.gamma_da),
+                                baseline_scale_5ht=float(self.cfg.gamma_5ht),
                             )
 
                         p_model_has_grad = bool(t1_loss_rl.requires_grad or t1_loss_ntp.requires_grad)
-                        # Scale Pass B step LR directly by ct_w (so AdamW & clip_grad_norm_ do not cancel cross_turn_weight)
+                        # Scale Pass B step LR directly by ct_w using Pass B's own da_lr_scale
                         t1_lr_base = float(self.cfg.online_lr) * (
-                            da_lr_scale if t1_loss_rl.requires_grad else float(ntp_gate)
+                            t1_da_lr_scale if t1_loss_rl.requires_grad else float(ntp_gate)
                         )
                         t1_lr = t1_lr_base * ct_w
                         if p_model_has_grad and t1_lr > 1e-12:
@@ -1217,6 +1444,7 @@ class OnlineRLManager:
                                     w_5ht=new_w_5ht,
                                     decay=1.0,
                                     build_mask=False,
+                                    r_ext=r_ext_t1,
                                 )
                             for l in layers:
                                 br = self.slots[l].branch
@@ -1238,6 +1466,9 @@ class OnlineRLManager:
                     except Exception as exc:
                         logger.warning("Cross-turn t+1 delayed evaluation skipped (non-fatal): %s", exc)
                     finally:
+                        prev_used_t1 = None
+                        p_inp = p_tgt = p_out = p_hs = p_chunks = p_nll = None
+                        t1_loss_ntp = t1_loss_rl = t1_total = p_a_nll = p_a_hs = p_ref_t = None
                         if not p_step_ok:
                             self.optimizer.zero_grad(set_to_none=True)
                             for l in layers:
@@ -1261,6 +1492,7 @@ class OnlineRLManager:
                         "a1": int(a1),
                         "ref_lp": ref_lp_list,
                         "step_t": int(step_idx),
+                        "allow_ntp": bool(not skip_ntp),
                     }
                     while len(self._pending_prev_turns) > 16:
                         oldest = next(iter(self._pending_prev_turns))
@@ -1271,6 +1503,7 @@ class OnlineRLManager:
                 "r_da": round(r_da, 4),
                 "r_5ht": round(r_5ht, 4),
                 "r_int": round(r_int, 4),
+                "r_ext": None if r_ext_val is None else round(r_ext_val, 4),
                 "ntp_gate": round(ntp_gate, 4),
                 "ntp_loss": round(loss_ntp_val, 4),
                 "rl_loss": round(loss_rl_val, 4),

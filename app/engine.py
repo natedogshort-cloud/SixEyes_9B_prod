@@ -4,6 +4,7 @@ import gc
 import importlib.util
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -12,7 +13,7 @@ import threading
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Generator, Optional
+from typing import Any, Callable, Generator, Optional
 
 from .config import Settings
 from .online_rl import OnlineRLConfig, OnlineRLManager
@@ -199,10 +200,19 @@ class BaseSixEyesEngine:
     def set_online_config(self, updates: dict[str, Any]) -> dict[str, Any]:
         raise NotImplementedError
 
-    def save_online_weights(self) -> dict[str, Any]:
+    def save_online_weights(self, *, tag: str = "auto", healthy: Optional[bool] = None) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def list_online_snapshots(self) -> list[dict[str, Any]]:
+        return []
+
+    def rollback_online_weights(self, snap_name: Optional[str] = None, *, preserve_config: bool = True) -> dict[str, Any]:
         raise NotImplementedError
 
     def reset_online_weights(self) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def score_text_nll(self, prompt_text: str, target_text: str) -> dict[str, float]:
         raise NotImplementedError
 
     def clear_pending_turn(self, conv_id: Optional[str] = None, *, deleted: bool = False) -> None:
@@ -214,6 +224,10 @@ class BaseSixEyesEngine:
         params: GenerationParams,
         cancel_event: threading.Event,
         conv_id: str = "default",
+        *,
+        skip_ntp: bool = False,
+        consolidate_slots: bool = True,
+        reward_fn: Optional[Callable[[dict[str, Any]], Optional[float]]] = None,
     ) -> Generator[dict[str, Any], None, None]:
         raise NotImplementedError
 
@@ -252,11 +266,12 @@ class MockSixEyesEngine(BaseSixEyesEngine):
         self._online_surprise_ema: float = float(self._online_cfg.surprise_target)
         self._online_w_da: float = float(self._online_cfg.da_ratio_override) if self._online_cfg.da_ratio_override is not None else 0.5
         self._online_w_5ht: float = float(1.0 - self._online_w_da)
-        self._mock_pending_convs: set[str] = set()
+        self._mock_pending_convs: dict[str, bool] = {}
         self._online_last: dict[str, Any] = {
             "r_da": 0.0,
             "r_5ht": 0.0,
             "r_int": 0.0,
+            "r_ext": None,
             "ntp_gate": 1.0,
             "ntp_loss": 0.0,
             "rl_loss": 0.0,
@@ -322,7 +337,7 @@ class MockSixEyesEngine(BaseSixEyesEngine):
             if conv_id is None:
                 self._mock_pending_convs.clear()
             else:
-                self._mock_pending_convs.discard(str(conv_id))
+                self._mock_pending_convs.pop(str(conv_id), None)
 
     def set_online_config(self, updates: dict[str, Any]) -> dict[str, Any]:
         if not self._gen_lock.acquire(timeout=1.5):
@@ -342,28 +357,196 @@ class MockSixEyesEngine(BaseSixEyesEngine):
         finally:
             self._gen_lock.release()
 
-    def save_online_weights(self) -> dict[str, Any]:
-        with self._gen_lock:
-            self.settings.online_weights_dir.mkdir(parents=True, exist_ok=True)
-            now = time.time()
-            payload = {
-                "format": "sixeyes-online-v1-mock",
-                "online_steps": self._online_steps,
-                "config": self._online_cfg.to_dict(),
-                "saved_at": now,
-            }
-            tmp = Path(str(self._mock_online_file) + ".tmp")
-            tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-            os.replace(tmp, self._mock_online_file)
+    def _save_mock_snapshot_unlocked(self, *, tag: str = "auto", healthy: Optional[bool] = None) -> dict[str, Any]:
+        self.settings.online_weights_dir.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+        is_healthy = bool(healthy) if healthy is not None else (str(tag) in ("watchdog_healthy", "watchdog_baseline", "manual"))
+        snap_name = f"snap_{int(self._online_steps):06d}_{int(now * 1000)}"
+        snap_dir = self.settings.online_weights_dir / snap_name
+        snap_dir.mkdir(parents=True, exist_ok=True)
+        snap_meta = {
+            "snapshot_dir": snap_name,
+            "online_steps": self._online_steps,
+            "config": self._online_cfg.to_dict(),
+            "saved_at": now,
+            "rl_mode": self._online_cfg.rl_mode,
+            "healthy": is_healthy,
+            "tag": str(tag or "auto"),
+        }
+        (snap_dir / "snap_meta.json").write_text(json.dumps(snap_meta, indent=2), encoding="utf-8")
+        payload = {
+            "format": "sixeyes-online-v1-mock",
+            "snapshot_dir": snap_name,
+            "online_steps": self._online_steps,
+            "config": self._online_cfg.to_dict(),
+            "saved_at": now,
+            "healthy": is_healthy,
+            "tag": str(tag or "auto"),
+        }
+        tmp = Path(str(self._mock_online_file) + ".tmp")
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        os.replace(tmp, self._mock_online_file)
+        keep_n = max(1, int(self._online_cfg.keep_rollback_snapshots))
+        valid_snaps = self.list_online_snapshots()
+        keep_names = {snap_name}
+        for s in valid_snaps:
+            if len(keep_names) >= keep_n:
+                break
+            keep_names.add(s["snapshot_dir"])
+        for s in valid_snaps:
+            if s["healthy"]:
+                keep_names.add(s["snapshot_dir"])
+                break
+        for child in list(self.settings.online_weights_dir.iterdir()):
+            if child.is_dir() and child.name.startswith("snap_") and child.name not in keep_names:
+                shutil.rmtree(child, ignore_errors=True)
+        with self._status_lock:
+            self._online_unsaved = 0
+            self._online_saved_at = now
+            self._online_source = "online"
+        self._sync_mock_status_online()
+        return self.get_online_state()
+
+    def save_online_weights(self, *, tag: str = "auto", healthy: Optional[bool] = None) -> dict[str, Any]:
+        with self._status_lock:
+            is_ready = self._status.state == "ready"
+        if not is_ready:
+            raise RuntimeError("Model is not loaded yet.")
+        if not self._gen_lock.acquire(timeout=1.5):
+            raise RuntimeError("Model is busy generating — wait for the current reply to finish before saving.")
+        try:
+            return self._save_mock_snapshot_unlocked(tag=tag, healthy=healthy)
+        finally:
+            self._gen_lock.release()
+
+    def list_online_snapshots(self) -> list[dict[str, Any]]:
+        if not self.settings.online_weights_dir.is_dir():
+            return []
+        active_snap = None
+        if self._mock_online_file.is_file():
+            try:
+                active_snap = json.loads(self._mock_online_file.read_text(encoding="utf-8")).get("snapshot_dir")
+            except Exception:
+                active_snap = None
+        out: list[dict[str, Any]] = []
+        for child in self.settings.online_weights_dir.iterdir():
+            if not (child.is_dir() and child.name.startswith("snap_")):
+                continue
+            sm = child / "snap_meta.json"
+            if not sm.is_file():
+                continue
+            try:
+                info = json.loads(sm.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            out.append(
+                {
+                    "snapshot_dir": child.name,
+                    "online_steps": int(info.get("online_steps", 0)),
+                    "saved_at": float(info.get("saved_at", child.stat().st_mtime)),
+                    "rl_mode": str(info.get("rl_mode", self._online_cfg.rl_mode)),
+                    "healthy": bool(info.get("healthy", True)),
+                    "tag": str(info.get("tag", "auto")),
+                    "active": child.name == active_snap,
+                }
+            )
+        out.sort(key=lambda x: (x["saved_at"], x["snapshot_dir"]), reverse=True)
+        return out
+
+    def rollback_online_weights(self, snap_name: Optional[str] = None, *, preserve_config: bool = True) -> dict[str, Any]:
+        with self._status_lock:
+            is_ready = self._status.state == "ready"
+        if not is_ready:
+            raise RuntimeError("Model is not loaded yet.")
+        if not self._gen_lock.acquire(timeout=1.5):
+            raise RuntimeError("Model is busy generating — wait for the current reply to finish before rolling back.")
+        try:
+            snaps = self.list_online_snapshots()
+            if not snaps:
+                raise RuntimeError("No saved mock snapshots available to roll back to.")
+            active_snap = next((s for s in snaps if s["active"]), None)
+            target = None
+            if snap_name:
+                for s in snaps:
+                    if s["snapshot_dir"] == snap_name:
+                        target = s
+                        break
+                if target is None:
+                    raise ValueError(f"Snapshot not found: {snap_name}")
+            else:
+                if active_snap is not None and active_snap["healthy"] and self._online_unsaved > 0:
+                    target = active_snap
+                else:
+                    cur_step = active_snap["online_steps"] if active_snap is not None else self._online_steps
+                    older_h = [s for s in snaps if (not s["active"]) and s["healthy"] and int(s["online_steps"]) <= int(cur_step)]
+                    any_h = [s for s in snaps if s["healthy"] and not s["active"]]
+                    act_h = [s for s in snaps if s["healthy"]]
+                    target = (older_h or any_h or act_h or snaps)[0]
+
+            if active_snap is not None and active_snap["snapshot_dir"] != target["snapshot_dir"]:
+                bad_sm = self.settings.online_weights_dir / active_snap["snapshot_dir"] / "snap_meta.json"
+                if bad_sm.is_file():
+                    try:
+                        binfo = json.loads(bad_sm.read_text(encoding="utf-8"))
+                        binfo["healthy"] = False
+                        bad_sm.write_text(json.dumps(binfo, indent=2), encoding="utf-8")
+                    except Exception:
+                        pass
+
+            sm = json.loads((self.settings.online_weights_dir / target["snapshot_dir"] / "snap_meta.json").read_text(encoding="utf-8"))
             with self._status_lock:
+                self._online_steps = int(sm.get("online_steps", 0))
                 self._online_unsaved = 0
-                self._online_saved_at = now
+                self._online_saved_at = sm.get("saved_at")
                 self._online_source = "online"
+                if (not preserve_config) and isinstance(sm.get("config"), dict):
+                    self._online_cfg = self._online_cfg.validated_update(sm["config"])
+                if self._online_cfg.da_ratio_override is not None:
+                    self._online_w_da = float(self._online_cfg.da_ratio_override)
+                    self._online_w_5ht = float(1.0 - self._online_w_da)
+                self._mock_pending_convs.clear()
+            tmp = Path(str(self._mock_online_file) + ".tmp")
+            tmp.write_text(json.dumps({**sm, "format": "sixeyes-online-v1-mock"}, indent=2), encoding="utf-8")
+            os.replace(tmp, self._mock_online_file)
             self._sync_mock_status_online()
-            return self.get_online_state()
+            return {
+                "snapshot_dir": target["snapshot_dir"],
+                "online_steps": self._online_steps,
+                "online": self.get_online_state(),
+            }
+        finally:
+            self._gen_lock.release()
+
+    def _score_text_nll_unlocked(self, prompt_text: str, target_text: str) -> dict[str, float]:
+        # Deterministic lexical-overlap heuristic in mock mode so frontier & held-out prediction tests behave meaningfully
+        p_words = set(re.findall(r"[a-z0-9]{3,}", (prompt_text or "").lower()))
+        t_words = re.findall(r"[a-z0-9]{3,}", (target_text or "").lower())
+        if not t_words:
+            return {"nll": 2.0, "tokens": 0, "open_mean": float(self._online_cfg.open_target)}
+        overlap = sum(1 for w in t_words if w in p_words) / max(len(t_words), 1)
+        nll = max(0.4, 2.4 - 1.1 * overlap)
+        open_mean = max(16.0, float(self._online_cfg.open_target) - 8.0 * (1.0 - overlap))
+        return {"nll": round(nll, 4), "tokens": len(t_words), "open_mean": round(open_mean, 2)}
+
+    def score_text_nll(self, prompt_text: str, target_text: str) -> dict[str, float]:
+        with self._status_lock:
+            if self._status.state != "ready":
+                raise RuntimeError("Model is not loaded yet.")
+        if not self._gen_lock.acquire(timeout=2.0):
+            raise RuntimeError("Model is busy generating.")
+        try:
+            return self._score_text_nll_unlocked(prompt_text, target_text)
+        finally:
+            self._gen_lock.release()
 
     def reset_online_weights(self) -> dict[str, Any]:
-        with self._gen_lock:
+        with self._status_lock:
+            is_ready = self._status.state == "ready"
+        if not is_ready:
+            raise RuntimeError("Model is not loaded yet.")
+        if not self._gen_lock.acquire(timeout=1.5):
+            raise RuntimeError("Model is busy generating — wait for the current reply to finish before resetting.")
+        try:
             if self.settings.online_weights_dir.exists():
                 shutil.rmtree(self.settings.online_weights_dir)
             with self._status_lock:
@@ -379,6 +562,7 @@ class MockSixEyesEngine(BaseSixEyesEngine):
                     "r_da": 0.0,
                     "r_5ht": 0.0,
                     "r_int": 0.0,
+                    "r_ext": None,
                     "ntp_gate": 1.0,
                     "ntp_loss": 0.0,
                     "rl_loss": 0.0,
@@ -395,6 +579,8 @@ class MockSixEyesEngine(BaseSixEyesEngine):
                 }
             self._sync_mock_status_online()
             return self.get_online_state()
+        finally:
+            self._gen_lock.release()
 
     def get_hyperparams(self) -> dict[str, Any]:
         with self._status_lock:
@@ -481,7 +667,14 @@ class MockSixEyesEngine(BaseSixEyesEngine):
         params: GenerationParams,
         cancel_event: threading.Event,
         conv_id: str = "default",
+        *,
+        skip_ntp: bool = False,
+        consolidate_slots: bool = True,
+        reward_fn: Optional[Callable[[dict[str, Any]], Optional[float]]] = None,
     ) -> Generator[dict[str, Any], None, None]:
+        with self._status_lock:
+            if self._status.state != "ready":
+                raise RuntimeError(f"Model is not ready yet (current state: {self._status.state}).")
         if not self._gen_lock.acquire(blocking=False):
             raise RuntimeError("Model is currently generating another response.")
         try:
@@ -500,15 +693,16 @@ class MockSixEyesEngine(BaseSixEyesEngine):
             think_emitted = 0
             think_elapsed = 0.0
             budget_hit = False
+            think_text_acc = ""
             with self._status_lock:
                 cfg_snap = self._online_cfg
                 online_src_snap = self._online_source
             if params.enable_thinking:
                 think_t0 = time.time()
                 think_text = (
-                    f"Analyzing the user's request ({len(messages)} turns in context): "
-                    f"considering how SixEyes 1-stream split weights ({cfg_snap.rl_mode}, "
-                    f"NTP={'on' if cfg_snap.online_ntp_enabled else 'off'}) should respond clearly and concisely."
+                    f"Analyzing the task ({len(messages)} turns in context): "
+                    f"formulating a direct, verifiable response using SixEyes 1-stream split weights "
+                    f"({cfg_snap.rl_mode}, NTP={'on' if cfg_snap.online_ntp_enabled else 'off'})."
                 )
                 think_words = think_text.split(" ")
                 budget = max(16, int(params.thinking_budget))
@@ -518,8 +712,9 @@ class MockSixEyesEngine(BaseSixEyesEngine):
                         break
                     piece = tok if idx == 0 else " " + tok
                     think_emitted += 1
+                    think_text_acc += piece
                     yield {"type": "think_delta", "text": piece}
-                    time.sleep(0.01)
+                    time.sleep(0.004)
                 think_elapsed = round(max(time.time() - think_t0, 0.01), 2)
                 yield {
                     "type": "think_done",
@@ -528,34 +723,113 @@ class MockSixEyesEngine(BaseSixEyesEngine):
                     "budget_hit": budget_hit,
                 }
 
-            reply = (
-                f"**[Mock SixEyes-9B5.1_prod]** Received your message ({len(messages)} turns in context):\n\n"
-                f"> {last_user[:200]}\n\n"
-                f"**Active Runtime Hyperparams:** `gen_temperature={params.temperature}`, "
-                f"`pot_per_step={hp['pot_per_step']}`, `dep_base={hp['dep_base']}`, "
-                f"`depot=[{hp['depot_low']}, {hp['depot_high']}]`, "
-                f"`dexat_dev={dex_dev}`, `dexat_bias={dex_bias}`, `dexat_short_tau={dex_tau}`\n\n"
-                f"**Online Learning:** `rl_mode={cfg_snap.rl_mode}`, "
-                f"`online_ntp={cfg_snap.online_ntp_enabled}`, `weights={online_src_snap}`\n\n"
-                "```python\n"
-                "def sixeyes_prod_ready():\n"
-                "    return '1-stream split bf16/fp32, Option 2/3 RL, NTP, and thinking stage are live!'\n"
-                "```\n"
-            )
+            sys_joined = " ".join(m.get("content", "") for m in messages if m.get("role") == "system")
+            if "[SIXEYES_RESEARCH_STEP1]" in sys_joined or "[SIXEYES_RESEARCH_STEP1]" in last_user:
+                q_line = ""
+                for ln in last_user.splitlines():
+                    if ln.strip().upper().startswith("QUESTION:"):
+                        q_line = ln.split(":", 1)[1].strip()
+                        break
+                q_clean = q_line or last_user.strip()[:120]
+                _skip = {"what", "when", "where", "which", "does", "that", "this", "with", "from", "into", "compared", "without", "role", "play"}
+                kw_terms = [w for w in re.findall(r"[A-Za-z0-9]+", q_clean) if len(w) >= 4 and w.lower() not in _skip]
+                query_terms = " ".join(kw_terms[:5]) or " ".join(re.findall(r"[A-Za-z0-9-]+", q_clean)[:5])
+                has_non_py = any(t in last_user for t in ("ARXIV(", "LOCAL(", "WIKI(", "SEARCH("))
+                if "PYTHON(" in last_user and (
+                    (not has_non_py)
+                    or "numeric" in q_clean.lower()
+                    or "bound" in q_clean.lower()
+                    or "code" in q_clean.lower()
+                    or "algorithm" in q_clean.lower()
+                ):
+                    reply = (
+                        f"PREDICTION: Bounded plasticity with exponential consolidation decay preserves stability while keeping variance below 0.25.\n"
+                        f"ACTION: PYTHON(import math; vals = [math.exp(-0.2*k) for k in range(10)]; "
+                        f"assert vals[0] == 1.0 and vals[-1] < 0.2; print(f'decay_sum={{sum(vals):.4f}}'))"
+                    )
+                elif "ARXIV(" in last_user:
+                    reply = (
+                        f"PREDICTION: Selective gating and consolidation mechanisms improve continual adaptation by protecting high-utility representations from interference.\n"
+                        f"ACTION: ARXIV({query_terms})"
+                    )
+                elif "LOCAL(" in last_user:
+                    reply = (
+                        f"PREDICTION: Local documentation specifies exact gating and continual-learning invariants for this mechanism.\n"
+                        f"ACTION: LOCAL({query_terms})"
+                    )
+                elif "WIKI(" in last_user:
+                    reply = (
+                        f"PREDICTION: Core domain literature defines concrete stability-plasticity bounds for this mechanism.\n"
+                        f"ACTION: WIKI({query_terms})"
+                    )
+                else:
+                    reply = (
+                        f"PREDICTION: Core domain literature defines concrete stability-plasticity bounds for this mechanism.\n"
+                        f"ACTION: SEARCH({query_terms})"
+                    )
+            elif "[SIXEYES_RESEARCH_STEP2]" in sys_joined or "[SIXEYES_RESEARCH_STEP2]" in last_user:
+                ev_words = re.findall(r"[A-Za-z][A-Za-z0-9_-]{3,}", last_user)
+                key_terms = []
+                for w in ev_words:
+                    wl = w.lower()
+                    if wl not in ("evidence", "source", "result", "question", "prediction", "direct", "verdict", "next") and wl not in key_terms:
+                        key_terms.append(w)
+                    if len(key_terms) >= 8:
+                        break
+                summary_terms = ", ".join(key_terms[:6]) if key_terms else "gated consolidation"
+                reply = (
+                    f"VERDICT: REFINED\n"
+                    f"DIRECT_RESULT: Retrieved evidence establishes that {summary_terms} govern the trade-off between rapid adaptation and catastrophic forgetting under constrained capacity.\n"
+                    f"NEXT_QUESTION: How do quantitative stability bounds on {key_terms[0] if key_terms else 'synaptic gating'} scale as protected capacity approaches 60%?"
+                )
+            else:
+                reply = (
+                    f"**[Mock SixEyes-9B5.1_prod]** Received your message ({len(messages)} turns in context):\n\n"
+                    f"> {last_user[:200]}\n\n"
+                    f"**Active Runtime Hyperparams:** `gen_temperature={params.temperature}`, "
+                    f"`pot_per_step={hp['pot_per_step']}`, `dep_base={hp['dep_base']}`, "
+                    f"`depot=[{hp['depot_low']}, {hp['depot_high']}]`, "
+                    f"`dexat_dev={dex_dev}`, `dexat_bias={dex_bias}`, `dexat_short_tau={dex_tau}`\n\n"
+                    f"**Online Learning:** `rl_mode={cfg_snap.rl_mode}`, "
+                    f"`online_ntp={cfg_snap.online_ntp_enabled}`, `weights={online_src_snap}`\n\n"
+                    "```python\n"
+                    "def sixeyes_prod_ready():\n"
+                    "    return '1-stream split bf16/fp32, Option 2/3 RL, NTP, and thinking stage are live!'\n"
+                    "```\n"
+                )
             tokens = reply.split(" ")
             emitted = 0
+            emitted_answer = ""
             for idx, tok in enumerate(tokens):
                 if cancel_event.is_set() or emitted >= params.max_tokens:
                     break
                 piece = tok if idx == 0 else " " + tok
                 emitted += 1
+                emitted_answer += piece
                 yield {"type": "delta", "text": piece}
-                time.sleep(0.012)
+                time.sleep(0.004)
+
+            r_ext_val: Optional[float] = None
+            if reward_fn is not None and not cancel_event.is_set():
+                try:
+                    raw_r = reward_fn(
+                        {
+                            "answer": emitted_answer,
+                            "thinking": think_text_acc,
+                            "score_fn": self._score_text_nll_unlocked,
+                        }
+                    )
+                    if raw_r is not None:
+                        fv = float(raw_r)
+                        if math.isfinite(fv):
+                            r_ext_val = max(-1.0, min(1.0, fv))
+                except Exception as exc:
+                    logger.warning("Mock reward_fn failed (non-fatal): %s", exc)
 
             online_state = None
             with self._status_lock:
                 can_learn = self._online_cfg.rl_mode != "off" or (
-                    self._online_cfg.online_ntp_enabled and self._online_cfg.ntp_loss_weight > 0.0
+                    (not skip_ntp) and self._online_cfg.online_ntp_enabled and self._online_cfg.ntp_loss_weight > 0.0
                 )
             if not cancel_event.is_set() and can_learn:
                 with self._status_lock:
@@ -578,47 +852,37 @@ class MockSixEyesEngine(BaseSixEyesEngine):
                     ntp_gate = r_int if self._online_cfg.ntp_signal_gated else 1.0
                     conv_key = str(conv_id or "default")
                     ct_w = float(self._online_cfg.cross_turn_weight)
-                    t1_ran = (conv_key in self._mock_pending_convs) and ct_w > 0.0
-                    self._mock_pending_convs.add(conv_key)
-                    ntp_val = round(1.35 * self._online_cfg.ntp_loss_weight * ntp_gate if self._online_cfg.online_ntp_enabled else 0.0, 4)
-                    rl_val = round(-0.012 if self._online_cfg.rl_mode != "off" else 0.0, 4)
+                    prev_allow_ntp = self._mock_pending_convs.get(conv_key)
+                    t1_ran = (prev_allow_ntp is not None) and ct_w > 0.0
+                    self._mock_pending_convs[conv_key] = bool(not skip_ntp)
+                    do_ntp_now = (not skip_ntp) and self._online_cfg.online_ntp_enabled
+                    ntp_val = round(1.35 * self._online_cfg.ntp_loss_weight * ntp_gate if do_ntp_now else 0.0, 4)
+                    t1_ntp_val = round(1.35 * self._online_cfg.ntp_loss_weight * ntp_gate * ct_w if (t1_ran and prev_allow_ntp and self._online_cfg.online_ntp_enabled) else 0.0, 4)
+                    rl_val = round(-0.012 * (1.0 + (r_ext_val or 0.0)) if self._online_cfg.rl_mode != "off" else 0.0, 4)
                     self._online_last = {
                         "r_da": round(r_da, 4),
                         "r_5ht": round(r_5ht, 4),
                         "r_int": r_int,
+                        "r_ext": None if r_ext_val is None else round(r_ext_val, 4),
                         "ntp_gate": round(ntp_gate, 4),
                         "ntp_loss": ntp_val,
                         "rl_loss": rl_val,
                         "critic_loss": round(0.045 if self._online_cfg.rl_mode != "off" else 0.0, 4),
                         "t1_eval_ran": t1_ran,
                         "t1_rl_loss": round(rl_val * ct_w if t1_ran else 0.0, 4),
-                        "t1_ntp_loss": round(ntp_val * ct_w if t1_ran else 0.0, 4),
+                        "t1_ntp_loss": t1_ntp_val,
                         "open_mean": round(float(self._online_cfg.open_target) - 1.2, 2),
                         "habituation": 0.96,
                         "da_lr_scale": 1.15 if self._online_cfg.rl_mode == "option3" else 1.0,
-                        "protected_slots_mean": float(min(self._online_cfg.max_protected_slots, 48 + self._online_steps * 6)) if self._online_cfg.rl_mode == "option3" else 0.0,
+                        "protected_slots_mean": float(min(self._online_cfg.max_protected_slots, 48 + self._online_steps * 6)) if (self._online_cfg.rl_mode == "option3" and consolidate_slots) else 0.0,
                         "user_surprisal": round(surp, 4),
                         "update_elapsed_sec": 0.02,
                     }
                 self._sync_mock_status_online()
                 with self._status_lock:
                     should_save = self._online_cfg.auto_save_every > 0 and self._online_unsaved >= self._online_cfg.auto_save_every
-                    if should_save:
-                        now = time.time()
-                        snap_payload = {
-                            "format": "sixeyes-online-v1-mock",
-                            "online_steps": self._online_steps,
-                            "config": self._online_cfg.to_dict(),
-                            "saved_at": now,
-                        }
                 if should_save:
-                    self._mock_online_file.parent.mkdir(parents=True, exist_ok=True)
-                    tmp_f = self._mock_online_file.with_suffix(".tmp")
-                    tmp_f.write_text(json.dumps(snap_payload, indent=2), encoding="utf-8")
-                    os.replace(tmp_f, self._mock_online_file)
-                    with self._status_lock:
-                        self._online_unsaved = 0
-                        self._online_saved_at = snap_payload["saved_at"]
+                    self._save_mock_snapshot_unlocked(tag="auto", healthy=False)
                 online_state = self.get_online_state()
                 yield {"type": "online_update", "online": online_state}
             else:
@@ -637,6 +901,7 @@ class MockSixEyesEngine(BaseSixEyesEngine):
                     "elapsed_sec": round(elapsed, 2),
                     "tokens_per_sec": round(total_gen / elapsed, 2),
                     "state_stream": 0,
+                    "r_ext": r_ext_val,
                     "mock": True,
                 },
             }
@@ -707,6 +972,7 @@ class SixEyesEngine(BaseSixEyesEngine):
                 "r_da": 0.0,
                 "r_5ht": 0.0,
                 "r_int": 0.0,
+                "r_ext": None,
                 "ntp_gate": 1.0,
                 "ntp_loss": 0.0,
                 "rl_loss": 0.0,
@@ -755,7 +1021,7 @@ class SixEyesEngine(BaseSixEyesEngine):
         finally:
             self._gen_lock.release()
 
-    def save_online_weights(self) -> dict[str, Any]:
+    def save_online_weights(self, *, tag: str = "auto", healthy: Optional[bool] = None) -> dict[str, Any]:
         with self._status_lock:
             is_ready = self._status.state == "ready"
         if not is_ready or self.online_rl is None:
@@ -763,9 +1029,114 @@ class SixEyesEngine(BaseSixEyesEngine):
         if not self._gen_lock.acquire(timeout=1.5):
             raise RuntimeError("Model is busy generating — wait for the current reply to finish before saving.")
         try:
-            out = self.online_rl.save_online_weights()
+            out = self.online_rl.save_online_weights(tag=tag, healthy=healthy)
             self._sync_online_status()
             return out
+        finally:
+            self._gen_lock.release()
+
+    def list_online_snapshots(self) -> list[dict[str, Any]]:
+        if self.online_rl is None:
+            return []
+        return self.online_rl.list_snapshots()
+
+    def rollback_online_weights(self, snap_name: Optional[str] = None, *, preserve_config: bool = True) -> dict[str, Any]:
+        with self._status_lock:
+            is_ready = self._status.state == "ready"
+        if not is_ready or self.online_rl is None:
+            raise RuntimeError("Model is not loaded yet.")
+        if not self._gen_lock.acquire(timeout=1.5):
+            raise RuntimeError("Model is busy generating — wait for the current reply to finish before rolling back.")
+        try:
+            out = self.online_rl.rollback_to_snapshot(snap_name=snap_name, preserve_config=preserve_config)
+            if self.se is not None and hasattr(self.se, "get_runtime_hyperparams") and hasattr(self.se, "set_runtime_hyperparams"):
+                cur_hp = self.se.get_runtime_hyperparams(self.slots)
+                self.se.set_runtime_hyperparams(
+                    self.slots,
+                    depot_low=cur_hp.get("depot_low"),
+                    depot_high=cur_hp.get("depot_high"),
+                )
+            self._sync_online_status()
+            self._refresh_vram()
+            return out
+        finally:
+            self._gen_lock.release()
+
+    def _score_text_nll_unlocked(self, prompt_text: str, target_text: str) -> dict[str, float]:
+        """Read-only no-grad NLL & open-gate telemetry over `target_text` conditioned on `prompt_text`."""
+        torch = self.torch
+        if torch is None or self.tokenizer is None or self.text_model is None or self.lm_head is None:
+            raise RuntimeError("Model is not loaded yet.")
+        p_ids = self.tokenizer(prompt_text or "", add_special_tokens=False)["input_ids"]
+        t_ids = self.tokenizer(target_text or "", add_special_tokens=False)["input_ids"]
+        if not t_ids:
+            return {"nll": 0.0, "tokens": 0, "open_mean": float(self.online_rl.cfg.open_target if self.online_rl else 72.0)}
+        t_ids = t_ids[:512]
+        if not p_ids:
+            bos = self.tokenizer.bos_token_id
+            if isinstance(bos, int) and bos >= 0:
+                p_ids = [bos]
+            elif len(t_ids) >= 2:
+                p_ids = t_ids[:1]
+                t_ids = t_ids[1:]
+            else:
+                return {"nll": 0.0, "tokens": 0, "open_mean": float(self.online_rl.cfg.open_target if self.online_rl else 72.0)}
+        max_p = max(1, 1024 - len(t_ids))
+        p_ids = p_ids[-max_p:]
+        full_ids = p_ids + t_ids
+        if len(full_ids) < 2:
+            return {"nll": 0.0, "tokens": 0, "open_mean": float(self.online_rl.cfg.open_target if self.online_rl else 72.0)}
+
+        active_layers = [l for l, s in self.slots.items() if s.branch is not None]
+        self._set_state_stream(0)
+        self._stream_dexat(False)
+        for l in active_layers:
+            br = self.slots[l].branch
+            br.eval()
+            br.linear1.collect_open = True
+            br.linear1.open_stats = None
+        try:
+            with torch.no_grad():
+                inp = torch.tensor([full_ids[:-1]], dtype=torch.long, device=self.dev)
+                tgt = torch.tensor(full_ids[1:], dtype=torch.long, device=self.dev)
+                out = self.text_model(input_ids=inp, use_cache=False)
+                hs = out.last_hidden_state[0]
+                t_start = max(0, len(p_ids) - 1)
+                t_end = len(full_ids) - 1
+                hs_slice = hs[t_start:t_end]
+                tgt_slice = tgt[t_start:t_end]
+                nll_chunks = []
+                for i0 in range(0, hs_slice.size(0), 256):
+                    i1 = min(i0 + 256, hs_slice.size(0))
+                    logits = self.lm_head(hs_slice[i0:i1]).float()
+                    nll_chunks.append(torch.nn.functional.cross_entropy(logits, tgt_slice[i0:i1], reduction="none"))
+                    del logits
+                nll_val = float(torch.cat(nll_chunks, dim=0).mean().item()) if nll_chunks else 0.0
+                open_vals: list[float] = []
+                for l in active_layers:
+                    st = self.slots[l].branch.linear1.open_stats
+                    if st is not None and float(st[1]) > 0:
+                        open_vals.append(float(st[0] / st[1]))
+                default_open = float(self.online_rl.cfg.open_target) if self.online_rl is not None else 72.0
+                open_mean = sum(open_vals) / len(open_vals) if open_vals else default_open
+                del out, hs, hs_slice, tgt_slice, inp, tgt, nll_chunks
+                return {"nll": round(nll_val, 4), "tokens": int(t_end - t_start), "open_mean": round(open_mean, 2)}
+        finally:
+            for l in active_layers:
+                br = self.slots[l].branch
+                br.linear1.collect_open = False
+                br.linear1.open_stats = None
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+    def score_text_nll(self, prompt_text: str, target_text: str) -> dict[str, float]:
+        with self._status_lock:
+            if self._status.state != "ready":
+                raise RuntimeError("Model is not loaded yet.")
+        if not self._gen_lock.acquire(timeout=2.0):
+            raise RuntimeError("Model is busy generating.")
+        try:
+            return self._score_text_nll_unlocked(prompt_text, target_text)
         finally:
             self._gen_lock.release()
 
@@ -1575,6 +1946,10 @@ class SixEyesEngine(BaseSixEyesEngine):
         params: GenerationParams,
         cancel_event: threading.Event,
         conv_id: str = "default",
+        *,
+        skip_ntp: bool = False,
+        consolidate_slots: bool = True,
+        reward_fn: Optional[Callable[[dict[str, Any]], Optional[float]]] = None,
     ) -> Generator[dict[str, Any], None, None]:
         with self._status_lock:
             if self._status.state != "ready":
@@ -1873,13 +2248,36 @@ class SixEyesEngine(BaseSixEyesEngine):
             elapsed = max(time.time() - t0, 1e-6)
             n_gen = len(generated_ids)
 
+            final_answer_text = (answer_prefix + self._decode_visible(answer_ids)) if (answer_ids or answer_prefix) else emitted_answer
+            final_think_text = (think_prefix + self._decode_visible(think_ids)).split("</think>", 1)[0] if (think_ids or think_prefix) else emitted_think
+            r_ext_val: Optional[float] = None
+            if reward_fn is not None and not cancel_event.is_set():
+                try:
+                    raw_r = reward_fn(
+                        {
+                            "answer": final_answer_text,
+                            "thinking": final_think_text,
+                            "score_fn": self._score_text_nll_unlocked,
+                        }
+                    )
+                    if raw_r is not None:
+                        fv = float(raw_r)
+                        if math.isfinite(fv):
+                            r_ext_val = max(-1.0, min(1.0, fv))
+                except Exception as exc:
+                    logger.warning("Extrinsic reward_fn failed (non-fatal): %s", exc)
+
             # Automatic post-turn Option 2 / Option 3 RL + Online NTP update
             online_state = None
             can_learn = (
                 self.online_rl is not None
                 and (
                     self.online_rl.cfg.rl_mode != "off"
-                    or (self.online_rl.cfg.online_ntp_enabled and self.online_rl.cfg.ntp_loss_weight > 0.0)
+                    or (
+                        (not skip_ntp)
+                        and self.online_rl.cfg.online_ntp_enabled
+                        and self.online_rl.cfg.ntp_loss_weight > 0.0
+                    )
                 )
             )
             if can_learn and not cancel_event.is_set():
@@ -1892,6 +2290,9 @@ class SixEyesEngine(BaseSixEyesEngine):
                         asst_span=asst_span,
                         ref_asst_logprobs=gen_logprobs,
                         conv_id=conv_id,
+                        r_ext=r_ext_val,
+                        skip_ntp=skip_ntp,
+                        consolidate_slots=consolidate_slots,
                     )
                     self._sync_online_status()
                     if online_state is not None:
@@ -1917,6 +2318,7 @@ class SixEyesEngine(BaseSixEyesEngine):
                     "elapsed_sec": round(elapsed, 2),
                     "tokens_per_sec": round(n_gen / elapsed, 2),
                     "state_stream": stream_idx,
+                    "r_ext": r_ext_val,
                     "mock": False,
                 },
             }

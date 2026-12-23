@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>SixEyes 9B5.1 Chat</title>
+  <title>SixEyes 9B5.1 Autonomous Research & Chat</title>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
@@ -123,6 +123,13 @@
       <header class="topbar">
         <div class="topbar-left">
           <button id="open-sidebar-btn" class="icon-btn mobile-only" title="Open sidebar">☰</button>
+          <div class="mode-switch" role="tablist" aria-label="Workspace mode">
+            <button id="mode-chat-btn" type="button" class="mode-btn active" data-mode="chat">Chat</button>
+            <button id="mode-research-btn" type="button" class="mode-btn" data-mode="research">
+              <span id="research-live-dot" class="research-dot hidden"></span>
+              Research Agent
+            </button>
+          </div>
           <h2 id="chat-title" class="chat-title" title="Click to rename">New chat</h2>
         </div>
         <div class="topbar-right">
@@ -148,37 +155,190 @@
         <p id="banner-detail" class="muted small"></p>
       </div>
 
-      <!-- Messages -->
-      <div id="messages" class="messages">
-        <div id="empty-state" class="empty-state">
-          <div class="logo-dot logo-lg"></div>
-          <h3>SixEyes 9B5.1 Sparse Distill</h3>
-          <p class="muted">
-            Private chat interface running directly on your RunPod GPU pod.
-            Conversations are saved to SQLite on persistent storage.
-          </p>
+      <!-- Chat Workspace -->
+      <div id="chat-workspace" class="chat-workspace">
+        <!-- Messages -->
+        <div id="messages" class="messages">
+          <div id="empty-state" class="empty-state">
+            <div class="logo-dot logo-lg"></div>
+            <h3>SixEyes 9B5.1 Sparse Distill</h3>
+            <p class="muted">
+              Private chat & autonomous research console running on your RunPod GPU pod.
+              Switch to <strong>Research Agent</strong> above to run the self-directed continual RL loop.
+            </p>
+          </div>
         </div>
+
+        <!-- Composer -->
+        <footer class="composer-wrap">
+          <div id="toast" class="toast hidden"></div>
+          <form id="chat-form" class="composer">
+            <textarea
+              id="chat-input"
+              rows="1"
+              placeholder="Message SixEyes… (Enter to send, Shift+Enter for newline)"
+              aria-label="Message input"
+            ></textarea>
+            <div class="composer-actions">
+              <button id="composer-think-btn" type="button" class="btn btn-ghost btn-sm think-toggle-btn active" title="Toggle Qwen thinking stage">
+                Think: On
+              </button>
+              <button id="send-btn" type="submit" class="btn btn-primary">Send</button>
+              <button id="stop-btn" type="button" class="btn btn-danger hidden">Stop</button>
+            </div>
+          </form>
+        </footer>
       </div>
 
-      <!-- Composer -->
-      <footer class="composer-wrap">
-        <div id="toast" class="toast hidden"></div>
-        <form id="chat-form" class="composer">
-          <textarea
-            id="chat-input"
-            rows="1"
-            placeholder="Message SixEyes… (Enter to send, Shift+Enter for newline)"
-            aria-label="Message input"
-          ></textarea>
-          <div class="composer-actions">
-            <button id="composer-think-btn" type="button" class="btn btn-ghost btn-sm think-toggle-btn active" title="Toggle Qwen thinking stage">
-              Think: On
-            </button>
-            <button id="send-btn" type="submit" class="btn btn-primary">Send</button>
-            <button id="stop-btn" type="button" class="btn btn-danger hidden">Stop</button>
+      <!-- Autonomous Research Agent Workspace -->
+      <div id="research-workspace" class="research-workspace hidden">
+        <div id="research-toast" class="toast hidden"></div>
+
+        <!-- Top Control & Specialization Header -->
+        <div class="research-header">
+          <div class="research-controls-row">
+            <div class="research-btn-group">
+              <button id="res-start-btn" type="button" class="btn btn-primary btn-sm">▶ Start Autonomous Loop</button>
+              <button id="res-pause-btn" type="button" class="btn btn-ghost btn-sm hidden">⏸ Pause</button>
+              <button id="res-stop-now-btn" type="button" class="btn btn-danger btn-sm hidden">■ Stop Step</button>
+              <button id="res-step-btn" type="button" class="btn btn-ghost btn-sm">Step (1 Episode)</button>
+              <button id="res-watchdog-btn" type="button" class="btn btn-ghost btn-sm" title="Run anchor NLL coherence probe">Watchdog</button>
+              <button id="res-export-btn" type="button" class="btn btn-ghost btn-sm">Export JSON</button>
+            </div>
+            <div class="research-state-wrap">
+              <span id="res-state-badge" class="res-state-badge">idle</span>
+              <span id="res-activity" class="muted small">Idle</span>
+            </div>
           </div>
-        </form>
-      </footer>
+
+          <div class="research-pack-row">
+            <label class="res-inline-field">
+              <span class="muted small">Specialized Field Pack</span>
+              <select id="res-pack-select" class="online-select"></select>
+            </label>
+            <div class="res-sources-wrap">
+              <span class="muted small">Enabled Sources</span>
+              <div class="res-source-pills">
+                <label class="source-pill"><input type="checkbox" class="res-src-cb" value="wiki" checked /> Wikipedia</label>
+                <label class="source-pill"><input type="checkbox" class="res-src-cb" value="arxiv" checked /> arXiv</label>
+                <label class="source-pill"><input type="checkbox" class="res-src-cb" value="search" checked /> Web Search</label>
+                <label class="source-pill"><input type="checkbox" class="res-src-cb" value="local" checked /> Local Docs</label>
+                <label class="source-pill"><input type="checkbox" class="res-src-cb" value="python" checked /> Python Sandbox</label>
+              </div>
+            </div>
+            <button id="res-apply-cfg-btn" type="button" class="btn btn-primary btn-sm">Apply Loop Config</button>
+          </div>
+
+          <p id="res-pack-desc" class="muted small res-pack-desc"></p>
+
+          <details class="res-advanced">
+            <summary class="muted small">Loop & Verifier Settings</summary>
+            <div class="res-adv-grid">
+              <label class="field" style="margin-bottom:0;">
+                <span>Max episodes (0=∞)</span>
+                <input id="res-max-ep" type="number" min="0" max="10000" value="0" />
+              </label>
+              <label class="field" style="margin-bottom:0;">
+                <span>Cooldown (sec)</span>
+                <input id="res-pause-sec" type="number" min="0" max="300" step="0.5" value="2.5" />
+              </label>
+              <label class="field" style="margin-bottom:0;">
+                <span>Max branch depth</span>
+                <input id="res-max-depth" type="number" min="0" max="8" value="3" />
+              </label>
+              <label class="field" style="margin-bottom:0;">
+                <span>Auto Option 3 after N</span>
+                <input id="res-opt3-after" type="number" min="1" max="1000" value="5" />
+              </label>
+              <label class="field" style="margin-bottom:0;">
+                <span>Watchdog every N</span>
+                <input id="res-wd-every" type="number" min="0" max="500" value="10" />
+              </label>
+              <label class="field" style="margin-bottom:0;">
+                <span>Max NLL drift</span>
+                <input id="res-wd-drift" type="number" min="0.05" max="5" step="0.05" value="0.65" />
+              </label>
+              <label class="checkbox-row" style="margin: 6px 0 0;">
+                <input id="res-auto-opt3" type="checkbox" checked />
+                <span>Auto-graduate Option 2 → 3</span>
+              </label>
+              <label class="checkbox-row" style="margin: 6px 0 0;">
+                <input id="res-heldout-check" type="checkbox" checked />
+                <span>Held-out NLL prediction verifier</span>
+              </label>
+              <label class="checkbox-row" style="margin: 6px 0 0;">
+                <input id="res-think-on" type="checkbox" checked />
+                <span>Enable thinking stage</span>
+              </label>
+              <div style="display:flex; gap:6px; align-items:flex-end;">
+                <button id="res-reset-db-btn" type="button" class="btn btn-danger btn-sm">Reset Pack Queue</button>
+              </div>
+            </div>
+          </details>
+
+          <!-- Telemetry Summary Cards -->
+          <div class="res-stats-strip">
+            <div class="stat-tile"><span class="muted small">Episodes</span><strong id="res-stat-episodes">0</strong></div>
+            <div class="stat-tile"><span class="muted small">Verified Results</span><strong id="res-stat-verified">0</strong></div>
+            <div class="stat-tile"><span class="muted small">Avg r_ext</span><strong id="res-stat-rext">0.00</strong></div>
+            <div class="stat-tile"><span class="muted small">Frontier Queued</span><strong id="res-stat-queued">0</strong></div>
+            <div class="stat-tile"><span class="muted small">Watchdog Baseline</span><strong id="res-stat-watchdog">—</strong></div>
+          </div>
+        </div>
+
+        <!-- Research Sub-Tabs -->
+        <div class="res-subtabs">
+          <button type="button" class="res-subtab active" data-subtab="episodes">Live Episodes</button>
+          <button type="button" class="res-subtab" data-subtab="frontier">Research Frontier</button>
+          <button type="button" class="res-subtab" data-subtab="findings">Verified Findings</button>
+          <button type="button" class="res-subtab" data-subtab="safety">Watchdog & Local Docs</button>
+        </div>
+
+        <!-- Sub-Tab 1: Live Episodes -->
+        <div id="res-pane-episodes" class="res-pane">
+          <div id="res-episodes-list" class="res-card-list"></div>
+        </div>
+
+        <!-- Sub-Tab 2: Frontier -->
+        <div id="res-pane-frontier" class="res-pane hidden">
+          <form id="res-add-seed-form" class="res-seed-form">
+            <input id="res-seed-input" type="text" placeholder="Add a focused research question to this specialized field…" />
+            <button type="submit" class="btn btn-primary btn-sm">+ Add Seed</button>
+          </form>
+          <div id="res-frontier-list" class="res-card-list"></div>
+        </div>
+
+        <!-- Sub-Tab 3: Findings -->
+        <div id="res-pane-findings" class="res-pane hidden">
+          <div id="res-findings-list" class="res-card-list"></div>
+        </div>
+
+        <!-- Sub-Tab 4: Watchdog, Rollback Snapshots & Local Docs -->
+        <div id="res-pane-safety" class="res-pane hidden">
+          <div class="res-safety-grid">
+            <div class="hp-card">
+              <div class="hp-row-head">
+                <span>Online Rollback Snapshots</span>
+                <button id="res-rollback-btn" type="button" class="btn btn-danger btn-sm">Rollback Last Healthy</button>
+              </div>
+              <div id="res-snapshots-list" class="res-mini-list"></div>
+            </div>
+            <div class="hp-card">
+              <div class="hp-row-head">
+                <span>Coherence Watchdog Runs</span>
+              </div>
+              <div id="res-watchdog-list" class="res-mini-list"></div>
+            </div>
+            <div class="hp-card">
+              <div class="hp-row-head">
+                <span>Local Docs Source</span>
+                <span id="res-local-dir" class="muted small"></span>
+              </div>
+              <div id="res-local-docs-list" class="res-mini-list"></div>
+            </div>
+          </div>
+        </div>
+      </div>
     </section>
 
     <!-- Right Hyperparameters & Settings Drawer -->
@@ -414,11 +574,19 @@
             </label>
           </div>
           <div id="ol-opt3-knobs" class="grid-2">
-            <label class="field" style="margin-bottom: 0;">
+            <label class="field" style="margin-bottom: 6px;">
               <span>Max protected slots</span>
               <input id="ol-max-prot" type="number" min="0" max="448" step="16" value="320" disabled />
             </label>
+            <label class="field" style="margin-bottom: 6px;">
+              <span>Extrinsic weight (r_ext)</span>
+              <input id="ol-ext-weight" type="number" min="0" max="2" step="0.05" value="0.6" />
+            </label>
           </div>
+          <label class="checkbox-row" style="margin-bottom: 0;">
+            <input id="ol-ext-slot-gate" type="checkbox" checked />
+            <span>Gate Option 3 slot protection by verified r_ext</span>
+          </label>
         </div>
 
         <div class="drawer-actions">
