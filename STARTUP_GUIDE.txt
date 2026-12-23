@@ -1,0 +1,200 @@
+================================================================================
+SixEyes 9B5.1 Prod + Web App — RunPod Startup Guide
+================================================================================
+
+This guide contains the exact commands used to install dependencies, configure
+SixEyes_9B5.1_prod.py with the FastAPI chat webapp, speed up model loading via
+/dev/shm, and expose it on a RunPod GPU pod.
+
+Paths used on this pod:
+  - Webapp directory:   /workspace/ng-video-lecture/SixEyes/webapp
+  - SixEyes runtime:    /workspace/ng-video-lecture/SixEyes/webapp/SixEyes_9B5.1_prod.py
+  - Base model weights: /workspace/ng-video-lecture/SixEyes/weights/Qwen3.5-9B
+  - 32-layer ckpt:      /workspace/ng-video-lecture/SixEyes/9B5.0/SixEyes_9B5.1_sparse_distill
+  - Online RL weights:  /workspace/online_weights/SixEyes-9B5.1-online
+  - Chat SQLite DB:     /workspace/data/chats.db
+  - Server log:         /workspace/sixeyes_webapp.log
+
+
+--------------------------------------------------------------------------------
+1. Install Python & CUDA Dependencies (Keeping Existing PyTorch / Triton)
+--------------------------------------------------------------------------------
+Pin the preinstalled CUDA torch & triton so pip does not overwrite them, use
+/tmp/pip-cache (RunPod's /workspace network volume does not allow chmod), and
+pin flash-linear-attention==0.5.2 (0.6.0 breaks on Triton 3.4):
+
+  CONSTRAINTS=/tmp/sixeyes-constraints.txt
+  python3 -c "import torch, triton; print(f'torch=={torch.__version__}\ntriton=={triton.__version__}')" > "$CONSTRAINTS"
+
+  PIP_CACHE_DIR=/tmp/pip-cache pip install --no-cache-dir -c "$CONSTRAINTS" \
+    -r /workspace/ng-video-lecture/SixEyes/webapp/requirements.txt \
+    datasets einops \
+    flash-linear-attention==0.5.2 fla-core==0.5.2
+
+Record the requirements hash so start_runpod.sh skips redundant pip installs:
+
+  python3 -c "import hashlib, pathlib; print(hashlib.sha256(pathlib.Path('/workspace/ng-video-lecture/SixEyes/webapp/requirements.txt').read_bytes()).hexdigest())" \
+    > /workspace/.sixeyes_deps_installed
+
+(Optional) Verify imports and pre-compile the inline CUDA C++ extension:
+
+  python3 -c "
+  import importlib.util, sys, torch, fla, bitsandbytes
+  from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+  spec = importlib.util.spec_from_file_location('sixeyes_9b51_runtime', '/workspace/ng-video-lecture/SixEyes/webapp/SixEyes_9B5.1_prod.py')
+  mod = importlib.util.module_from_spec(spec)
+  sys.modules['sixeyes_9b51_runtime'] = mod
+  spec.loader.exec_module(mod)
+  print('CUDA ext:', mod._get_sixeyes_cuda_ext())
+  "
+
+
+--------------------------------------------------------------------------------
+2. Mark Pre-Downloaded Local Checkpoints (Skip Hugging Face Re-Download)
+--------------------------------------------------------------------------------
+engine.py checks for a `.download_complete` file in both BASE_WEIGHTS_DIR and
+CHECKPOINT_DIR before trying to download from Hugging Face:
+
+  echo "local-verified-32-layers" > /workspace/ng-video-lecture/SixEyes/9B5.0/SixEyes_9B5.1_sparse_distill/.download_complete
+
+(Qwen3.5-9B already has /workspace/ng-video-lecture/SixEyes/weights/Qwen3.5-9B/.download_complete.)
+
+
+--------------------------------------------------------------------------------
+3. (Recommended) Stage Qwen3.5-9B into /dev/shm RAM Disk for Fast Boots
+--------------------------------------------------------------------------------
+safetensors mmap reads directly off /workspace can take ~25-30 min on slow
+network volumes. Copying the 4 shards in parallel into /dev/shm cuts base model
+loading to ~4 seconds. start_runpod.sh automatically uses /dev/shm/Qwen3.5-9B
+whenever `.download_complete` exists there:
+
+  SRC=/workspace/ng-video-lecture/SixEyes/weights/Qwen3.5-9B
+  DST=/dev/shm/Qwen3.5-9B
+  mkdir -p "$DST"
+  for f in "$SRC"/*; do
+    [ -f "$f" ] || continue
+    case "$(basename "$f")" in
+      *.safetensors) continue ;;
+      *) cp "$f" "$DST/$(basename "$f")" ;;
+    esac
+  done
+  ls "$SRC"/*.safetensors | xargs -P 4 -I {} cp {} "$DST/"
+  echo "staged-ramdisk" > "$DST/.download_complete"
+
+
+--------------------------------------------------------------------------------
+4. Configure webapp/.env (Real GPU Mode, MOCK_MODEL=0)
+--------------------------------------------------------------------------------
+Generate a password hash and session secret if creating/rotating credentials:
+
+  python3 /workspace/ng-video-lecture/SixEyes/webapp/scripts/hash_password.py
+
+IMPORTANT: Single-quote APP_PASSWORD_HASH and SESSION_SECRET in .env!
+scrypt hashes contain `$` characters (scrypt$16384$8$1$...), and start_runpod.sh
+runs `set -u` + `source .env`, so unquoted `$` will cause an unbound variable error.
+
+Example /workspace/ng-video-lecture/SixEyes/webapp/.env:
+
+  MOCK_MODEL=0
+  USE_WORKSPACE_VENV=0
+  INSTALL_DELTA_KERNELS=0
+
+  HOST=0.0.0.0
+  PORT=8000
+  WORKSPACE_DIR=/workspace
+
+  BASE_REPO=Qwen/Qwen3.5-9B
+  CHECKPOINT_REPO=EthanShort/SixEyes-9B5.1-sparse-distill
+  BASE_WEIGHTS_DIR=/workspace/ng-video-lecture/SixEyes/weights/Qwen3.5-9B
+  CHECKPOINT_DIR=/workspace/ng-video-lecture/SixEyes/9B5.0/SixEyes_9B5.1_sparse_distill
+  SIXEYES_MODULE_PATH=/workspace/ng-video-lecture/SixEyes/webapp/SixEyes_9B5.1_prod.py
+
+  FROZEN_BF16_GEMM=1
+  COMPACT_FROZEN=0
+  DECODE_SPARSE=1
+  USE_CUDA_EXT=1
+  GEN_KV_CACHE=1
+  RUN_WARMUP=1
+
+  APP_USERNAME=ethan
+  APP_PASSWORD_HASH='scrypt$16384$8$1$<salt>$<hash>'
+  SESSION_SECRET='<random-secret>'
+
+
+--------------------------------------------------------------------------------
+5. Start the Webapp
+--------------------------------------------------------------------------------
+Foreground (interactive terminal / tmux):
+
+  bash /workspace/ng-video-lecture/SixEyes/webapp/scripts/start_runpod.sh
+
+Or background with persistent log:
+
+  nohup bash /workspace/ng-video-lecture/SixEyes/webapp/scripts/start_runpod.sh \
+    </dev/null >/workspace/sixeyes_webapp.log 2>&1 &
+
+Watch loading progress:
+
+  tail -f /workspace/sixeyes_webapp.log
+
+Stop the running webapp:
+
+  pkill -f "uvicorn app.main:app"
+
+
+--------------------------------------------------------------------------------
+6. Access the Webapp from Your Browser
+--------------------------------------------------------------------------------
+Option A — If port 8000 is exposed in RunPod ("Expose HTTP Ports: 8000"):
+  Open:  https://<pod-id>-8000.proxy.runpod.net
+
+Option B — If ONLY port 8888 (Jupyter) is exposed on your pod (no pod restart):
+  1. Stop JupyterLab on port 8888:
+       pkill -f jupyter-lab || true
+
+  2. Add this server block inside the `http { ... }` section of /etc/nginx/nginx.conf:
+
+       server {
+           listen 8888;
+           listen [::]:8888;
+           client_max_body_size 50m;
+
+           location / {
+               add_header Cache-Control no-cache;
+               include snippets/nginx-proxy.conf;
+               proxy_buffering off;
+               proxy_cache off;
+               proxy_read_timeout 3600s;
+               proxy_send_timeout 3600s;
+               proxy_pass http://127.0.0.1:8000;
+           }
+       }
+
+  3. Test and reload nginx:
+       nginx -t && nginx -s reload
+
+  4. Open:  https://<pod-id>-8888.proxy.runpod.net
+
+Option C — SSH tunnel from your local laptop (avoids local port 8000 conflicts):
+  ssh -N -L 8080:127.0.0.1:8000 root@<pod-public-ip> -p <pod-ssh-port>
+  Then open:  http://localhost:8080
+
+
+--------------------------------------------------------------------------------
+7. Verify Health, Real GPU Mode, & Recommended Chat Settings
+--------------------------------------------------------------------------------
+Quick health check:
+
+  curl -s http://127.0.0.1:8000/api/health && echo ""
+
+Check GPU status & verify mock=False (after logging in via browser, the top-right
+pill should read "Ready · ~37-41 GB", NOT "Ready (Mock)"):
+
+  nvidia-smi
+
+Recommended UI chat settings (⚙ Hyperparams -> Chat):
+  - Repetition penalty: 1.15 (prevents verbatim repetition loops)
+  - Think toggle:       Off (checkpoint was distilled on FineWeb-Edu prose)
+  - Online RL tab:      Use "Save Online Weights" to persist updates to
+                        /workspace/online_weights/SixEyes-9B5.1-online, or
+                        "Reset to Original" to reload clean base checkpoint weights.

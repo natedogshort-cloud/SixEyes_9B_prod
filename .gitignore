@@ -1,0 +1,17 @@
+.env
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+local_workspace/
+data/
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.pid
+*.pt
+*.pth
+*.safetensors
+.DS_Store

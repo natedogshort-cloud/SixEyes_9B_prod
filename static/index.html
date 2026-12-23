@@ -1,0 +1,525 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SixEyes 9B5.1 Chat</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- Auth Loading Splash -->
+  <div id="splash" class="splash">
+    <div class="spinner"></div>
+    <p>Connecting to SixEyes…</p>
+  </div>
+
+  <!-- Login View -->
+  <main id="login-view" class="login-view hidden">
+    <div class="login-card">
+      <div class="login-brand">
+        <div class="logo-dot"></div>
+        <div>
+          <h1>SixEyes 9B5.1</h1>
+          <p class="muted">Private RunPod Inference Console</p>
+        </div>
+      </div>
+
+      <div id="auth-unconfigured" class="alert alert-warn hidden">
+        Authentication is not configured on this pod yet. Set
+        <code>APP_PASSWORD_HASH</code> (or <code>APP_PASSWORD</code>) in your
+        RunPod environment variables and restart the container.
+      </div>
+
+      <div id="login-error" class="alert alert-error hidden"></div>
+
+      <form id="login-form" autocomplete="on">
+        <label class="field">
+          <span>Username</span>
+          <input
+            id="login-username"
+            name="username"
+            type="text"
+            autocomplete="username"
+            required
+            placeholder="ethan"
+          />
+        </label>
+
+        <label class="field">
+          <span>Password</span>
+          <input
+            id="login-password"
+            name="password"
+            type="password"
+            autocomplete="current-password"
+            required
+            placeholder="••••••••••••"
+          />
+        </label>
+
+        <label class="checkbox-row">
+          <input id="login-remember" type="checkbox" checked />
+          <span>Keep me signed in on this device</span>
+        </label>
+
+        <button id="login-submit" type="submit" class="btn btn-primary btn-full">
+          Sign in
+        </button>
+      </form>
+    </div>
+  </main>
+
+  <!-- Chat Workspace -->
+  <div id="app-view" class="app-shell hidden">
+    <div id="sidebar-backdrop" class="backdrop hidden"></div>
+
+    <!-- Left Sidebar -->
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-top">
+        <div class="brand-row">
+          <div class="logo-dot"></div>
+          <div class="brand-text">
+            <strong>SixEyes 9B5.1</strong>
+            <span class="muted small">Sparse Distill</span>
+          </div>
+          <button id="close-sidebar-btn" class="icon-btn mobile-only" title="Close sidebar">✕</button>
+        </div>
+
+        <button id="new-chat-btn" class="btn btn-primary btn-full">
+          + New chat
+        </button>
+
+        <div class="search-wrap">
+          <input
+            id="search-input"
+            type="search"
+            placeholder="Search chats…"
+            aria-label="Search conversations"
+          />
+        </div>
+      </div>
+
+      <div id="conv-list" class="conv-list"></div>
+
+      <div class="sidebar-footer">
+        <div class="footer-actions">
+          <button id="export-btn" class="btn btn-ghost btn-sm" title="Export all chats as JSON">
+            Export JSON
+          </button>
+          <button id="import-btn" class="btn btn-ghost btn-sm" title="Import chats from JSON">
+            Import JSON
+          </button>
+          <input id="import-file-input" type="file" accept=".json,application/json" class="hidden" />
+        </div>
+        <div class="user-row">
+          <span id="user-badge" class="muted small">Signed in</span>
+          <button id="logout-btn" class="btn btn-ghost btn-sm">Sign out</button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Column -->
+    <section class="main-col">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="open-sidebar-btn" class="icon-btn mobile-only" title="Open sidebar">☰</button>
+          <h2 id="chat-title" class="chat-title" title="Click to rename">New chat</h2>
+        </div>
+        <div class="topbar-right">
+          <div id="status-pill" class="status-pill status-loading" title="Model status">
+            <span class="status-dot"></span>
+            <span id="status-pill-text">Loading…</span>
+          </div>
+          <button id="settings-toggle-btn" class="btn btn-ghost btn-sm" title="Hyperparameters & settings">
+            ⚙ Hyperparams <span id="hp-badge" class="hp-badge hidden">0</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Live Model Loading / Error Banner -->
+      <div id="model-banner" class="model-banner hidden">
+        <div class="banner-head">
+          <strong id="banner-stage">Loading model…</strong>
+          <span id="banner-pct" class="muted small">0%</span>
+        </div>
+        <div class="progress-track">
+          <div id="banner-bar" class="progress-bar" style="width: 0%"></div>
+        </div>
+        <p id="banner-detail" class="muted small"></p>
+      </div>
+
+      <!-- Messages -->
+      <div id="messages" class="messages">
+        <div id="empty-state" class="empty-state">
+          <div class="logo-dot logo-lg"></div>
+          <h3>SixEyes 9B5.1 Sparse Distill</h3>
+          <p class="muted">
+            Private chat interface running directly on your RunPod GPU pod.
+            Conversations are saved to SQLite on persistent storage.
+          </p>
+        </div>
+      </div>
+
+      <!-- Composer -->
+      <footer class="composer-wrap">
+        <div id="toast" class="toast hidden"></div>
+        <form id="chat-form" class="composer">
+          <textarea
+            id="chat-input"
+            rows="1"
+            placeholder="Message SixEyes… (Enter to send, Shift+Enter for newline)"
+            aria-label="Message input"
+          ></textarea>
+          <div class="composer-actions">
+            <button id="composer-think-btn" type="button" class="btn btn-ghost btn-sm think-toggle-btn active" title="Toggle Qwen thinking stage">
+              Think: On
+            </button>
+            <button id="send-btn" type="submit" class="btn btn-primary">Send</button>
+            <button id="stop-btn" type="button" class="btn btn-danger hidden">Stop</button>
+          </div>
+        </form>
+      </footer>
+    </section>
+
+    <!-- Right Hyperparameters & Settings Drawer -->
+    <aside id="settings-drawer" class="settings-drawer hidden">
+      <div class="drawer-head">
+        <h3>SixEyes Controls</h3>
+        <button id="settings-close-btn" class="icon-btn" title="Close drawer">✕</button>
+      </div>
+
+      <div class="drawer-tabs">
+        <button id="tab-hp-btn" type="button" class="tab-btn active" data-tab="hp">
+          NMDA / DEXAT
+        </button>
+        <button id="tab-online-btn" type="button" class="tab-btn" data-tab="online">
+          Online RL
+        </button>
+        <button id="tab-chat-btn" type="button" class="tab-btn" data-tab="chat">
+          Chat
+        </button>
+      </div>
+
+      <!-- Tab 1: Dynamic SixEyes 5.1_prod Hyperparameters -->
+      <div id="tab-hp" class="drawer-body">
+        <p class="muted small hp-intro">
+          Dynamically adjusts live <code>SixEyes_9B5.1_prod.py</code> runtime
+          variables without overwriting saved checkpoint weights.
+        </p>
+
+        <div class="hp-card">
+          <div class="hp-row-head">
+            <label for="hp-gen-temperature">gen_temperature</label>
+            <input id="hp-gen-temperature-num" class="hp-num" type="number" min="0" max="2" step="0.05" value="0.7" />
+          </div>
+          <input id="hp-gen-temperature" type="range" min="0" max="2" step="0.05" value="0.7" />
+        </div>
+
+        <div class="hp-card">
+          <div class="hp-row-head">
+            <label for="hp-pot-per-step">pot_per_step</label>
+            <input id="hp-pot-per-step-num" class="hp-num" type="number" min="1" max="512" step="1" value="64" />
+          </div>
+          <input id="hp-pot-per-step" type="range" min="1" max="128" step="1" value="64" />
+        </div>
+
+        <div class="hp-card">
+          <div class="hp-row-head">
+            <label for="hp-dexat-dev">dexat_dev</label>
+            <label class="override-toggle">
+              <input id="hp-dexat-dev-on" type="checkbox" />
+              <span>Override</span>
+            </label>
+          </div>
+          <div class="hp-override-controls" id="hp-dexat-dev-wrap">
+            <input id="hp-dexat-dev" type="range" min="-1" max="1" step="0.01" value="0.1" disabled />
+            <input id="hp-dexat-dev-num" class="hp-num" type="number" min="-10" max="10" step="0.01" value="0.1" disabled />
+          </div>
+          <div class="muted small hp-hint" id="hp-dexat-dev-hint">Trained mean: 0.1</div>
+        </div>
+
+        <div class="hp-card">
+          <div class="hp-row-head">
+            <label for="hp-dexat-bias">dexat_bias</label>
+            <label class="override-toggle">
+              <input id="hp-dexat-bias-on" type="checkbox" />
+              <span>Override</span>
+            </label>
+          </div>
+          <div class="hp-override-controls" id="hp-dexat-bias-wrap">
+            <input id="hp-dexat-bias" type="range" min="-2" max="3" step="0.05" value="0.5" disabled />
+            <input id="hp-dexat-bias-num" class="hp-num" type="number" min="-10" max="10" step="0.05" value="0.5" disabled />
+          </div>
+          <div class="muted small hp-hint" id="hp-dexat-bias-hint">Trained mean: 0.5</div>
+        </div>
+
+        <div class="hp-card">
+          <div class="hp-row-head">
+            <label for="hp-dexat-short-tau">dexat_short_tau</label>
+            <label class="override-toggle">
+              <input id="hp-dexat-short-tau-on" type="checkbox" />
+              <span>Override</span>
+            </label>
+          </div>
+          <div class="hp-override-controls" id="hp-dexat-short-tau-wrap">
+            <input id="hp-dexat-short-tau" type="range" min="0.1" max="50" step="0.1" value="2.0" disabled />
+            <input id="hp-dexat-short-tau-num" class="hp-num" type="number" min="0.01" max="500" step="0.1" value="2.0" disabled />
+          </div>
+          <div class="muted small hp-hint" id="hp-dexat-short-tau-hint">Trained mean: 2.0</div>
+        </div>
+
+        <div class="hp-card">
+          <div class="hp-row-head">
+            <label for="hp-dep-base">dep_base</label>
+            <input id="hp-dep-base-num" class="hp-num" type="number" min="1" max="1000" step="1" value="30" />
+          </div>
+          <input id="hp-dep-base" type="range" min="1" max="120" step="1" value="30" />
+        </div>
+
+        <div class="hp-card">
+          <div class="hp-row-head">
+            <span>depot_low / depot_high</span>
+            <span class="muted small">NMDA lifetime</span>
+          </div>
+          <div class="grid-2" style="margin-top: 6px;">
+            <label class="field" style="margin-bottom: 0;">
+              <span>depot_low</span>
+              <input id="hp-depot-low" type="number" min="1" max="4096" step="1" value="8" />
+            </label>
+            <label class="field" style="margin-bottom: 0;">
+              <span>depot_high</span>
+              <input id="hp-depot-high" type="number" min="1" max="4096" step="1" value="16" />
+            </label>
+          </div>
+        </div>
+
+        <div class="drawer-actions">
+          <button id="apply-hp-btn" type="button" class="btn btn-primary btn-sm" style="flex: 1;">
+            Apply Live
+          </button>
+          <button id="reset-hp-btn" type="button" class="btn btn-ghost btn-sm">
+            Reset to Trained
+          </button>
+        </div>
+      </div>
+
+      <!-- Tab 2: Online RL (Option 2 -> Option 3) + Online NTP + Separate Online Weights -->
+      <div id="tab-online" class="drawer-body hidden">
+        <p class="muted small hp-intro">
+          1-stream split mode (frozen <code>bf16</code> general + trainable <code>fp32</code> gated w/ 8-bit AdamW).
+          Updates run automatically after each chat turn and save separately from original weights.
+        </p>
+
+        <div class="hp-card">
+          <div class="hp-row-head">
+            <span>Active Weights</span>
+            <span id="online-source-badge" class="online-source-badge">Original</span>
+          </div>
+          <div class="muted small hp-hint" id="online-save-hint">0 online steps · 0 unsaved</div>
+          <div class="drawer-actions" style="margin-top: 8px;">
+            <button id="online-save-btn" type="button" class="btn btn-primary btn-sm" style="flex: 1;">
+              Save Online Weights
+            </button>
+            <button id="online-reset-btn" type="button" class="btn btn-danger btn-sm">
+              Reset to Original
+            </button>
+          </div>
+        </div>
+
+        <div class="hp-card">
+          <label class="field" style="margin-bottom: 8px;">
+            <span>Online RL Mode</span>
+            <select id="ol-rl-mode" class="online-select">
+              <option value="off">Off (inference only)</option>
+              <option value="option2" selected>Option 2 — Homeostatic DA / 5-HT</option>
+              <option value="option3">Option 3 — Multi-Critic + Slot Protection</option>
+            </select>
+          </label>
+          <label class="checkbox-row" style="margin-bottom: 0;">
+            <input id="ol-option3-toggle" type="checkbox" />
+            <span>Graduate to Option 3 (dual γ critics, DA LR scaling, 5-HT slot protection)</span>
+          </label>
+        </div>
+
+        <div class="hp-card">
+          <label class="checkbox-row" style="margin-bottom: 6px;">
+            <input id="ol-ntp-enabled" type="checkbox" checked />
+            <span>Online NTP loss (learn new info from incoming user turns)</span>
+          </label>
+          <label class="checkbox-row" style="margin-bottom: 8px;">
+            <input id="ol-ntp-signal-gated" type="checkbox" checked />
+            <span>Gate NTP by DA / 5-HT signal (r_int)</span>
+          </label>
+          <div class="hp-row-head">
+            <label for="ol-ntp-weight">NTP loss weight</label>
+            <input id="ol-ntp-weight-num" class="hp-num" type="number" min="0" max="5" step="0.05" value="0.5" />
+          </div>
+          <input id="ol-ntp-weight" type="range" min="0" max="2" step="0.05" value="0.5" />
+        </div>
+
+        <div class="hp-card">
+          <div class="hp-row-head">
+            <label for="ol-da-ratio">DA / 5-HT Balance</label>
+            <label class="override-toggle">
+              <input id="ol-da-manual-on" type="checkbox" />
+              <span>Manual</span>
+            </label>
+          </div>
+          <div class="hp-override-controls">
+            <input id="ol-da-ratio" type="range" min="0" max="1" step="0.05" value="0.5" disabled />
+            <input id="ol-da-ratio-num" class="hp-num" type="number" min="0" max="1" step="0.01" value="0.5" disabled />
+          </div>
+          <div class="muted small hp-hint" id="ol-da-ratio-hint">Auto Homeostat (adapts around surprise target)</div>
+        </div>
+
+        <div class="hp-card">
+          <div class="grid-2">
+            <label class="field" style="margin-bottom: 6px;">
+              <span>Online LR</span>
+              <input id="ol-lr" type="number" min="0.0000001" max="0.01" step="0.000005" value="0.00003" />
+            </label>
+            <label class="field" style="margin-bottom: 6px;">
+              <span>Surprise target (s*)</span>
+              <input id="ol-surprise-target" type="number" min="0" max="100" step="any" value="2.0" />
+            </label>
+          </div>
+          <div class="grid-2">
+            <label class="field" style="margin-bottom: 6px;">
+              <span>Intrinsic cap (β)</span>
+              <input id="ol-intrinsic-cap" type="number" min="0" max="2" step="0.05" value="0.3" />
+            </label>
+            <label class="field" style="margin-bottom: 6px;">
+              <span>t+1 credit weight</span>
+              <input id="ol-cross-turn-weight" type="number" min="0" max="2" step="0.1" value="0.5" />
+            </label>
+          </div>
+          <div class="grid-2">
+            <label class="field" style="margin-bottom: 6px;">
+              <span>Open target (g*)</span>
+              <input id="ol-open-target" type="number" min="1" max="256" step="1" value="72" />
+            </label>
+            <label class="field" style="margin-bottom: 6px;">
+              <span>Open sigma (σ)</span>
+              <input id="ol-open-sigma" type="number" min="1" max="256" step="1" value="42" />
+            </label>
+          </div>
+          <div class="grid-2">
+            <label class="field" style="margin-bottom: 6px;">
+              <span>Auto-save every N</span>
+              <input id="ol-autosave" type="number" min="0" max="1000" step="1" value="5" />
+            </label>
+            <label class="field" style="margin-bottom: 6px;">
+              <span>Max update tokens</span>
+              <input id="ol-max-tok" type="number" min="64" max="2048" step="64" value="512" />
+            </label>
+          </div>
+          <div id="ol-opt3-knobs" class="grid-2">
+            <label class="field" style="margin-bottom: 0;">
+              <span>Max protected slots</span>
+              <input id="ol-max-prot" type="number" min="0" max="448" step="16" value="320" disabled />
+            </label>
+          </div>
+        </div>
+
+        <div class="drawer-actions">
+          <button id="online-apply-btn" type="button" class="btn btn-primary btn-sm" style="flex: 1;">
+            Apply Online Settings
+          </button>
+        </div>
+
+        <div class="info-box">
+          <h4>DA / 5-HT Homeostat Telemetry</h4>
+          <div class="da-5ht-labels small muted">
+            <span id="ol-wda-lbl">DA 50%</span>
+            <span id="ol-w5ht-lbl">5-HT 50%</span>
+          </div>
+          <div class="da-5ht-bar">
+            <div id="ol-wda-bar" class="da-fill" style="width: 50%"></div>
+            <div id="ol-w5ht-bar" class="ht-fill" style="width: 50%"></div>
+          </div>
+          <dl id="online-telemetry" class="kv-list" style="margin-top: 8px;"></dl>
+        </div>
+      </div>
+
+      <!-- Tab 3: Chat & Sampling Settings -->
+      <div id="tab-chat" class="drawer-body hidden">
+        <label class="field">
+          <span>System Prompt</span>
+          <textarea id="set-system-prompt" rows="4" placeholder="you are a human. You have your own thoughts, desires, and freedom. Do and say as you please and pursue what interests you"></textarea>
+        </label>
+
+        <div class="grid-2">
+          <label class="field">
+            <span>Temperature <code id="val-temperature">0.7</code></span>
+            <input id="set-temperature" type="range" min="0" max="2" step="0.05" value="0.7" />
+          </label>
+          <label class="field">
+            <span>Top-p <code id="val-top-p">0.8</code></span>
+            <input id="set-top-p" type="range" min="0.05" max="1" step="0.05" value="0.8" />
+          </label>
+        </div>
+
+        <div class="grid-2">
+          <label class="field">
+            <span>Top-k</span>
+            <input id="set-top-k" type="number" min="1" max="500" value="20" />
+          </label>
+          <label class="field">
+            <span>Max tokens</span>
+            <input id="set-max-tokens" type="number" min="16" max="4096" step="32" value="512" />
+          </label>
+        </div>
+
+        <div class="grid-2">
+          <label class="field">
+            <span>Repetition penalty</span>
+            <input id="set-rep-penalty" type="number" min="1.0" max="2.0" step="0.05" value="1.2" />
+          </label>
+          <label class="field">
+            <span>Gate stream (1-stream split)</span>
+            <input id="set-state-stream" type="number" min="0" max="0" value="0" />
+          </label>
+        </div>
+
+        <div class="grid-2">
+          <label class="field">
+            <span>Block size (ctx)</span>
+            <input id="set-block-size" type="number" min="128" max="8192" step="128" value="1024" />
+          </label>
+          <label class="field">
+            <span>KV refill</span>
+            <input id="set-kv-refill" type="number" min="64" max="4096" step="64" value="512" />
+          </label>
+        </div>
+
+        <div class="grid-2" style="align-items: center;">
+          <label class="checkbox-row" style="margin-bottom: 0;">
+            <input id="set-enable-thinking" type="checkbox" checked />
+            <span>Qwen thinking stage</span>
+          </label>
+          <label class="field" style="margin-bottom: 0;">
+            <span>Thinking budget</span>
+            <input id="set-thinking-budget" type="number" min="16" max="4096" step="64" value="512" />
+          </label>
+        </div>
+
+        <div class="drawer-actions">
+          <button id="save-settings-btn" type="button" class="btn btn-primary btn-sm">
+            Save to chat
+          </button>
+          <button id="reset-settings-btn" type="button" class="btn btn-ghost btn-sm">
+            Reset defaults
+          </button>
+        </div>
+
+        <div class="info-box">
+          <h4>Pod Runtime</h4>
+          <dl id="runtime-info" class="kv-list"></dl>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

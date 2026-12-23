@@ -1,0 +1,10 @@
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+pydantic>=2.9.0
+requests>=2.32.0
+huggingface_hub>=0.27.0
+transformers>=5.2.0
+accelerate>=1.0.0
+safetensors>=0.4.5
+ninja>=1.11.1
+bitsandbytes>=0.43.0
