@@ -206,6 +206,7 @@
               <button id="res-export-btn" type="button" class="btn btn-ghost btn-sm">Export JSON</button>
             </div>
             <div class="research-state-wrap">
+              <span id="res-stream-badge" class="res-pill" title="Real-time SSE stream status">stream: off</span>
               <span id="res-state-badge" class="res-state-badge">idle</span>
               <span id="res-activity" class="muted small">Idle</span>
             </div>
@@ -296,6 +297,7 @@
 
         <!-- Sub-Tab 1: Live Episodes -->
         <div id="res-pane-episodes" class="res-pane">
+          <div id="res-live-feed" class="res-live-card hidden"></div>
           <div id="res-episodes-list" class="res-card-list"></div>
         </div>
 

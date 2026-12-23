@@ -499,6 +499,61 @@ class TestFastAPIResearchIntegration(unittest.TestCase):
                     self.assertEqual(rs_data["stats"]["episodes_total"], 0)
                     self.assertGreaterEqual(rs_data["stats"]["frontier_queued"], 4)
 
+                    # Real-time SSE live feed (/api/research/stream): requires auth & streams token-by-token events
+                    sc_sse_unauth, _, _ = await _asgi_request(app, "GET", "/api/research/stream")
+                    self.assertEqual(sc_sse_unauth, 401)
+
+                    seen_types: list[str] = []
+                    disconnect_ev = asyncio.Event()
+                    stream_ready = asyncio.Event()
+
+                    async def _consume_sse():
+                        scope = {
+                            "type": "http",
+                            "asgi": {"version": "3.0"},
+                            "http_version": "1.1",
+                            "method": "GET",
+                            "scheme": "http",
+                            "path": "/api/research/stream",
+                            "raw_path": b"/api/research/stream",
+                            "query_string": b"",
+                            "headers": [(b"host", b"testserver"), (b"cookie", cookie.encode("utf-8"))],
+                            "client": ("127.0.0.1", 50001),
+                            "server": ("testserver", 80),
+                        }
+                        buf = ""
+
+                        async def recv():
+                            await disconnect_ev.wait()
+                            return {"type": "http.disconnect"}
+
+                        async def send(msg):
+                            nonlocal buf
+                            if msg["type"] == "http.response.body":
+                                buf += msg.get("body", b"").decode("utf-8", errors="replace")
+                                while "\n\n" in buf:
+                                    frame, buf = buf.split("\n\n", 1)
+                                    for ln in frame.splitlines():
+                                        if ln.startswith("data:"):
+                                            ev = json.loads(ln[5:].strip())
+                                            et = ev.get("type", "")
+                                            seen_types.append(et)
+                                            if et == "snapshot":
+                                                stream_ready.set()
+                                            if et == "episode_done":
+                                                disconnect_ev.set()
+
+                        await app(scope, recv, send)
+
+                    sse_task = asyncio.create_task(_consume_sse())
+                    await asyncio.wait_for(stream_ready.wait(), timeout=3.0)
+                    sc_step2, _, _ = await _asgi_request(app, "POST", "/api/research/step", cookie=cookie)
+                    self.assertEqual(sc_step2, 200)
+                    await asyncio.wait_for(sse_task, timeout=10.0)
+                    app.state.research_agent.stop_and_join(timeout=5.0)
+                    for req_evt in ("snapshot", "episode_start", "step_start", "think_delta", "answer_delta", "tool_start", "tool_result", "step_update", "episode_done"):
+                        self.assertIn(req_evt, seen_types, f"Missing live SSE event {req_evt}; got {set(seen_types)}")
+
         asyncio.run(_run_all())
 
 

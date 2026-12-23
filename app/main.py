@@ -361,6 +361,44 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     def get_research_state(_user: str = Depends(require_user)):
         return research_agent.get_status()
 
+    @app.get("/api/research/stream")
+    async def stream_research_events(
+        request: Request,
+        _user: str = Depends(require_user),
+    ):
+        loop = asyncio.get_running_loop()
+        sub_id, queue, initial_snap = research_agent.subscribe(loop)
+
+        def sse(payload: dict[str, Any]) -> str:
+            return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+        async def event_stream():
+            try:
+                yield sse(initial_snap)
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        item = await asyncio.wait_for(queue.get(), timeout=1.0)
+                    except asyncio.TimeoutError:
+                        yield ": keepalive\n\n"
+                        continue
+                    if item is None:
+                        break
+                    yield sse(item)
+            finally:
+                research_agent.unsubscribe(sub_id)
+
+        return StreamingResponse(
+            event_stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache, no-transform",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
     @app.post("/api/research/start")
     def start_research(_user: str = Depends(require_user)):
         try:

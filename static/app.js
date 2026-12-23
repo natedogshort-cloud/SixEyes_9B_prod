@@ -31,6 +31,8 @@
     researchState: null,
     researchDirty: false,
     researchTimer: null,
+    researchEventSource: null,
+    liveEpisode: null,
     statusPolling: false,
     researchPolling: false,
     researchPollTick: 0,
@@ -210,9 +212,11 @@
   function showLogin(configured = true) {
     clearInterval(state.statusTimer);
     clearInterval(state.researchTimer);
+    disconnectResearchStream();
     state.hpDirty = false;
     state.onlineDirty = false;
     state.researchDirty = false;
+    state.liveEpisode = null;
     state.workspaceMode = "chat";
     state.resRenderSig = { episodes: "", frontier: "", findings: "", safety: "" };
     $("splash").classList.add("hidden");
@@ -782,7 +786,271 @@
     btn.textContent = enabled ? "Think: On" : "Think: Off";
   }
 
-  // ---------- Autonomous Research Agent Workspace ----------
+  // ---------- Autonomous Research Agent Workspace & Real-Time SSE Feed ----------
+  function setStreamBadge(text, cls = "") {
+    const b = $("res-stream-badge");
+    if (!b) return;
+    b.textContent = text;
+    b.className = `res-pill${cls ? " " + cls : ""}`;
+  }
+
+  function disconnectResearchStream() {
+    if (state.researchEventSource) {
+      try {
+        state.researchEventSource.close();
+      } catch (_) {}
+      state.researchEventSource = null;
+    }
+    setStreamBadge("stream: off");
+  }
+
+  function buildLiveEpisodeSkeleton(le) {
+    const host = $("res-live-feed");
+    if (!host) return;
+    if (!le) {
+      host.classList.add("hidden");
+      host.innerHTML = "";
+      return;
+    }
+    host.classList.remove("hidden");
+    host.innerHTML =
+      `<div class="res-card-head">` +
+      `<div class="res-card-title" id="live-ep-question"></div>` +
+      `<div class="res-badges">` +
+      `<span class="res-live-pill"><span class="research-dot"></span>LIVE</span>` +
+      `<span class="res-pill warn" id="live-ep-phase">STEP 1</span>` +
+      `<span class="res-pill hidden" id="live-ep-metrics"></span>` +
+      `</div></div>` +
+      `<div class="res-section" id="live-step1-box">` +
+      `<strong>Step 1 · Hypothesize & Choose Tool</strong>` +
+      `<details class="think-box think-live hidden" id="live-s1-think-box" open><summary id="live-s1-think-lbl">Thinking…</summary><div class="think-body" id="live-s1-think-body"></div></details>` +
+      `<pre class="res-live-pre cursor-blink" id="live-s1-answer"></pre>` +
+      `</div>` +
+      `<div class="res-section hidden" id="live-tool-box">` +
+      `<strong id="live-tool-head">Tool</strong>` +
+      `<div id="live-tool-body" class="small" style="margin-top:4px;"></div>` +
+      `<div id="live-tool-links" class="res-links" style="margin-top:6px;"></div>` +
+      `</div>` +
+      `<div class="res-section hidden" id="live-step2-box">` +
+      `<strong>Step 2 · External Evidence & Direct Synthesis</strong>` +
+      `<details class="think-box think-live hidden" id="live-s2-think-box" open><summary id="live-s2-think-lbl">Thinking…</summary><div class="think-body" id="live-s2-think-body"></div></details>` +
+      `<pre class="res-live-pre cursor-blink" id="live-s2-answer"></pre>` +
+      `</div>`;
+
+    $("live-ep-question").textContent = le.question || "";
+    if (le.step1?.thinking) {
+      $("live-s1-think-box").classList.remove("hidden");
+      $("live-s1-think-body").textContent = le.step1.thinking;
+      if (le.step1.thinking_meta) {
+        $("live-s1-think-box").open = false;
+        $("live-s1-think-box").classList.remove("think-live");
+        $("live-s1-think-lbl").textContent = `Thought (${le.step1.thinking_meta.thinking_elapsed_sec}s, ${le.step1.thinking_meta.thinking_tokens} tok)`;
+      }
+    }
+    if (le.step1?.answer) {
+      $("live-s1-answer").textContent = le.step1.answer;
+    }
+    if (le.tool) {
+      renderLiveToolBox(le.tool);
+      $("live-s1-answer").classList.remove("cursor-blink");
+    }
+    if (le.active_phase === "step2" || le.step2?.thinking || le.step2?.answer) {
+      $("live-step2-box").classList.remove("hidden");
+      $("live-ep-phase").textContent = "STEP 2";
+      $("live-s1-answer").classList.remove("cursor-blink");
+      if (le.step2?.thinking) {
+        $("live-s2-think-box").classList.remove("hidden");
+        $("live-s2-think-body").textContent = le.step2.thinking;
+        if (le.step2.thinking_meta) {
+          $("live-s2-think-box").open = false;
+          $("live-s2-think-box").classList.remove("think-live");
+          $("live-s2-think-lbl").textContent = `Thought (${le.step2.thinking_meta.thinking_elapsed_sec}s, ${le.step2.thinking_meta.thinking_tokens} tok)`;
+        }
+      }
+      if (le.step2?.answer) {
+        $("live-s2-answer").textContent = le.step2.answer;
+      }
+    } else if (le.active_phase === "tool") {
+      $("live-ep-phase").textContent = "TOOL";
+    }
+  }
+
+  function renderLiveToolBox(tl) {
+    const box = $("live-tool-box");
+    if (!box || !tl) return;
+    box.classList.remove("hidden");
+    const src = String(tl.source || "?").toUpperCase();
+    $("live-tool-head").textContent = tl.running ? `Tool (${src}) · Running…` : `Tool (${src}) · ${tl.ok ? "OK" : "Error"} (${tl.elapsed_sec ?? 0}s)`;
+    const body = $("live-tool-body");
+    if (tl.running) {
+      body.textContent = `Query: ${tl.query || ""}`;
+      $("live-tool-links").innerHTML = "";
+    } else {
+      body.textContent = `${tl.query || ""} — ${tl.ok ? (tl.evidence_preview || "") : (tl.error || "failed")}`;
+      $("live-tool-links").innerHTML = (tl.urls || [])
+        .map((u) =>
+          /^https?:\/\//i.test(u)
+            ? `<a href="${escapeHtml(u)}" target="_blank" rel="noopener noreferrer">${escapeHtml(u)}</a>`
+            : `<span class="res-pill">${escapeHtml(u)}</span>`
+        )
+        .join("");
+    }
+  }
+
+  function handleResearchStreamEvent(evt) {
+    if (!evt || !evt.type) return;
+    const t = evt.type;
+
+    if (t === "snapshot" || t === "status") {
+      if (evt.state) {
+        const isLive = evt.state === "running" || evt.state === "stepping";
+        $("research-live-dot")?.classList.toggle("hidden", !isLive);
+        const badge = $("res-state-badge");
+        if (badge) {
+          badge.textContent = evt.state;
+          badge.className = `res-state-badge state-${evt.state}`;
+        }
+        $("res-start-btn")?.classList.toggle("hidden", isLive);
+        $("res-pause-btn")?.classList.toggle("hidden", !isLive);
+        $("res-stop-now-btn")?.classList.toggle("hidden", !isLive);
+        if ($("res-step-btn")) $("res-step-btn").disabled = isLive;
+        if ($("res-watchdog-btn")) $("res-watchdog-btn").disabled = isLive;
+        if ($("res-rollback-btn")) $("res-rollback-btn").disabled = isLive;
+        if ($("res-reset-db-btn")) $("res-reset-db-btn").disabled = isLive;
+      }
+      if (evt.activity && $("res-activity")) {
+        $("res-activity").textContent = evt.activity;
+      }
+      if (t === "snapshot") {
+        state.liveEpisode = evt.live_episode || null;
+        buildLiveEpisodeSkeleton(state.liveEpisode);
+      }
+      return;
+    }
+
+    if (t === "episode_start") {
+      state.liveEpisode = {
+        episode_id: evt.episode_id,
+        question: evt.question,
+        active_phase: "step1",
+        step1: { thinking: "", answer: "" },
+        tool: null,
+        step2: { thinking: "", answer: "" },
+      };
+      buildLiveEpisodeSkeleton(state.liveEpisode);
+      return;
+    }
+
+    if (t === "step_start") {
+      const step = Number(evt.step || 1);
+      if ($("live-ep-phase")) $("live-ep-phase").textContent = `STEP ${step}`;
+      if (step === 2) {
+        $("live-s1-answer")?.classList.remove("cursor-blink");
+        $("live-step2-box")?.classList.remove("hidden");
+      }
+      return;
+    }
+
+    if (t === "think_delta") {
+      const step = Number(evt.step || 1);
+      const box = $(`live-s${step}-think-box`);
+      const body = $(`live-s${step}-think-body`);
+      if (box && body) {
+        box.classList.remove("hidden");
+        body.textContent += evt.text || "";
+        body.scrollTop = body.scrollHeight;
+      }
+      return;
+    }
+
+    if (t === "think_done") {
+      const step = Number(evt.step || 1);
+      const box = $(`live-s${step}-think-box`);
+      const lbl = $(`live-s${step}-think-lbl`);
+      if (box && lbl) {
+        box.open = false;
+        box.classList.remove("think-live");
+        const bud = evt.budget_hit ? " · budget" : "";
+        lbl.textContent = `Thought (${evt.thinking_elapsed_sec ?? 0}s, ${evt.thinking_tokens ?? 0} tok${bud})`;
+      }
+      return;
+    }
+
+    if (t === "answer_delta") {
+      const step = Number(evt.step || 1);
+      const pre = $(`live-s${step}-answer`);
+      if (pre) {
+        pre.textContent += evt.text || "";
+        pre.scrollTop = pre.scrollHeight;
+      }
+      return;
+    }
+
+    if (t === "tool_start") {
+      $("live-s1-answer")?.classList.remove("cursor-blink");
+      if ($("live-ep-phase")) $("live-ep-phase").textContent = `TOOL · ${String(evt.source || "").toUpperCase()}`;
+      renderLiveToolBox({ source: evt.source, query: evt.query, running: true });
+      return;
+    }
+
+    if (t === "tool_result") {
+      renderLiveToolBox({ ...evt, running: false });
+      return;
+    }
+
+    if (t === "step_update") {
+      const step = Number(evt.step || 1);
+      $(`live-s${step}-answer`)?.classList.remove("cursor-blink");
+      const mEl = $("live-ep-metrics");
+      if (mEl) {
+        const parts = [`S${step} r_ext ${Number(evt.r_ext ?? 0).toFixed(2)}`];
+        if (evt.online) {
+          parts.push(`DA ${Number(evt.online.r_da ?? 0).toFixed(2)}`);
+          parts.push(`5-HT ${Number(evt.online.r_5ht ?? 0).toFixed(2)}`);
+        }
+        mEl.textContent = parts.join(" · ");
+        mEl.classList.remove("hidden");
+      }
+      if (evt.online) {
+        loadOnlineState();
+      }
+      return;
+    }
+
+    if (t === "episode_done" || t === "episode_cancelled") {
+      state.liveEpisode = null;
+      buildLiveEpisodeSkeleton(null);
+      loadResearchState();
+      loadOnlineState();
+      return;
+    }
+
+    if (t === "watchdog") {
+      loadResearchState();
+      const wd = evt.run || {};
+      const wdMsg = wd.healthy ? "healthy" : wd.rolled_back ? `rolled back to ${wd.snapshot_name}` : "drift alert";
+      showToast(`Watchdog: NLL ${wd.probe_nll} (drift ${wd.drift >= 0 ? "+" : ""}${wd.drift}) — ${wdMsg}`, !wd.healthy);
+    }
+  }
+
+  function connectResearchStream() {
+    if (state.researchEventSource) return;
+    if (typeof EventSource === "undefined") return;
+    setStreamBadge("stream: connecting…", "warn");
+    const es = new EventSource("/api/research/stream", { withCredentials: true });
+    state.researchEventSource = es;
+    es.onopen = () => setStreamBadge("stream: live", "ok");
+    es.onmessage = (e) => {
+      try {
+        handleResearchStreamEvent(JSON.parse(e.data));
+      } catch (_) {}
+    };
+    es.onerror = () => {
+      if (state.researchEventSource !== es) return;
+      setStreamBadge("stream: reconnecting…", "warn");
+    };
+  }
+
   function setWorkspaceMode(mode) {
     state.workspaceMode = mode === "research" ? "research" : "chat";
     const isRes = state.workspaceMode === "research";
@@ -792,7 +1060,10 @@
     $("research-workspace").classList.toggle("hidden", !isRes);
     $("chat-title").classList.toggle("hidden", isRes);
     if (isRes) {
+      connectResearchStream();
       loadResearchState();
+    } else {
+      disconnectResearchStream();
     }
   }
 

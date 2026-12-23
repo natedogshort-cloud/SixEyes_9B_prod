@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import copy
 import logging
 import math
 import re
@@ -551,6 +553,159 @@ class AutonomousResearchAgent:
         self._step_cancel_event = threading.Event()
         self._local_docs_cache: tuple[float, list[dict[str, Any]]] = (0.0, [])
 
+        # Real-time SSE pub/sub event bus (isolated lock; never nested with self._lock)
+        self._sub_lock = threading.Lock()
+        self._sub_next_id: int = 1
+        self._subscribers: dict[int, tuple[asyncio.AbstractEventLoop, asyncio.Queue[Optional[dict[str, Any]]]]] = {}
+        self._live_episode: Optional[dict[str, Any]] = None
+
+    # ---------- Real-Time SSE Pub/Sub Event Bus ----------
+    @staticmethod
+    def _push_nonblocking(q: asyncio.Queue[Optional[dict[str, Any]]], item: Optional[dict[str, Any]]) -> None:
+        if item is None:
+            while q.full():
+                try:
+                    q.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+            try:
+                q.put_nowait(None)
+            except asyncio.QueueFull:
+                pass
+            return
+        if q.full():
+            try:
+                q.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+        try:
+            q.put_nowait(item)
+        except asyncio.QueueFull:
+            pass
+
+    def subscribe(self, loop: asyncio.AbstractEventLoop) -> tuple[int, asyncio.Queue[Optional[dict[str, Any]]], dict[str, Any]]:
+        """Register an async SSE consumer and return (sub_id, queue, initial_snapshot_event)."""
+        q: asyncio.Queue[Optional[dict[str, Any]]] = asyncio.Queue(maxsize=256)
+        with self._lock:
+            st = self._state
+            act = self._activity
+            err = self._last_error
+        with self._sub_lock:
+            sub_id = self._sub_next_id
+            self._sub_next_id += 1
+            self._subscribers[sub_id] = (loop, q)
+            live_copy = copy.deepcopy(self._live_episode)
+        snap = {
+            "type": "snapshot",
+            "state": st,
+            "activity": act,
+            "last_error": err,
+            "live_episode": live_copy,
+            "ts": round(time.time(), 3),
+        }
+        return sub_id, q, snap
+
+    def unsubscribe(self, sub_id: int) -> None:
+        with self._sub_lock:
+            self._subscribers.pop(sub_id, None)
+
+    def close_all_subscribers(self) -> None:
+        with self._sub_lock:
+            subs = list(self._subscribers.values())
+            self._subscribers.clear()
+        for loop, q in subs:
+            try:
+                if not loop.is_closed():
+                    loop.call_soon_threadsafe(self._push_nonblocking, q, None)
+            except RuntimeError:
+                pass
+
+    def _emit(self, event: dict[str, Any]) -> None:
+        payload = {**event, "ts": round(time.time(), 3)}
+        etype = payload.get("type")
+        with self._sub_lock:
+            if etype == "episode_start":
+                self._live_episode = {
+                    "episode_id": payload.get("episode_id", ""),
+                    "pack_id": payload.get("pack_id", ""),
+                    "question": payload.get("question", ""),
+                    "depth": int(payload.get("depth", 0)),
+                    "priority": payload.get("priority", 0.5),
+                    "active_step": 1,
+                    "active_phase": "step1",
+                    "step1": {"thinking": "", "answer": "", "r_ext": None, "thinking_meta": None},
+                    "tool": None,
+                    "step2": {"thinking": "", "answer": "", "r_ext": None, "thinking_meta": None},
+                    "online": None,
+                    "started_at": payload["ts"],
+                }
+            elif self._live_episode is not None:
+                le = self._live_episode
+                if etype == "step_start":
+                    step = int(payload.get("step", 1))
+                    le["active_step"] = step
+                    le["active_phase"] = f"step{step}"
+                elif etype == "think_delta":
+                    sk = f"step{int(payload.get('step', 1))}"
+                    if sk in le and len(le[sk]["thinking"]) < 16384:
+                        le[sk]["thinking"] += str(payload.get("text", ""))
+                elif etype == "think_done":
+                    sk = f"step{int(payload.get('step', 1))}"
+                    if sk in le:
+                        le[sk]["thinking_meta"] = {
+                            "thinking_tokens": payload.get("thinking_tokens", 0),
+                            "thinking_elapsed_sec": payload.get("thinking_elapsed_sec", 0.0),
+                            "budget_hit": bool(payload.get("budget_hit", False)),
+                        }
+                elif etype == "answer_delta":
+                    sk = f"step{int(payload.get('step', 1))}"
+                    if sk in le and len(le[sk]["answer"]) < 16384:
+                        le[sk]["answer"] += str(payload.get("text", ""))
+                elif etype == "tool_start":
+                    le["active_phase"] = "tool"
+                    le["tool"] = {
+                        "source": payload.get("source", ""),
+                        "query": payload.get("query", ""),
+                        "used_fallback": bool(payload.get("used_fallback", False)),
+                        "running": True,
+                    }
+                elif etype == "tool_result":
+                    le["tool"] = {
+                        "source": payload.get("source", ""),
+                        "query": payload.get("query", ""),
+                        "ok": bool(payload.get("ok", False)),
+                        "title": payload.get("title", ""),
+                        "evidence_preview": payload.get("evidence_preview", ""),
+                        "urls": payload.get("urls") or [],
+                        "python_exit_code": payload.get("python_exit_code"),
+                        "error": payload.get("error", ""),
+                        "elapsed_sec": payload.get("elapsed_sec", 0.0),
+                        "running": False,
+                    }
+                elif etype == "step_update":
+                    sk = f"step{int(payload.get('step', 1))}"
+                    if sk in le:
+                        le[sk]["r_ext"] = payload.get("r_ext")
+                    if payload.get("online"):
+                        le["online"] = payload["online"]
+                elif etype in ("episode_done", "episode_cancelled"):
+                    self._live_episode = None
+            subs = list(self._subscribers.values())
+
+        for loop, q in subs:
+            try:
+                if not loop.is_closed():
+                    loop.call_soon_threadsafe(self._push_nonblocking, q, payload)
+            except RuntimeError:
+                pass
+
+    def _emit_status(self) -> None:
+        with self._lock:
+            st = self._state
+            act = self._activity
+            err = self._last_error
+        self._emit({"type": "status", "state": st, "activity": act, "last_error": err})
+
     # ---------- Config & Lifecycle ----------
     def is_running(self) -> bool:
         with self._lock:
@@ -626,6 +781,7 @@ class AutonomousResearchAgent:
                 t = threading.Thread(target=self._run_loop, name="sixeyes-research", daemon=True)
                 self._worker_thread = t
                 t.start()
+        self._emit_status()
         return self.get_status()
 
     def pause(self, *, immediate: bool = False) -> dict[str, Any]:
@@ -635,6 +791,7 @@ class AutonomousResearchAgent:
                 self._step_cancel_event.set()
             if self._state in ("running", "stepping"):
                 self._activity = "Pausing..."
+        self._emit_status()
         return self.get_status()
 
     def stop_and_join(self, timeout: float = 5.0) -> None:
@@ -643,6 +800,7 @@ class AutonomousResearchAgent:
             t = self._worker_thread
         if t is not None and t.is_alive():
             t.join(timeout=timeout)
+        self.close_all_subscribers()
 
     def run_single_episode_async(self) -> dict[str, Any]:
         st = self.engine.get_status()
@@ -660,6 +818,7 @@ class AutonomousResearchAgent:
             t = threading.Thread(target=self._run_single_step_thread, name="sixeyes-research-step", daemon=True)
             self._worker_thread = t
             t.start()
+        self._emit_status()
         return self.get_status()
 
     def _run_single_step_thread(self) -> None:
@@ -670,12 +829,14 @@ class AutonomousResearchAgent:
                 self._activity = (
                     "Cancelled step" if (ep and ep.get("status") == "cancelled") else "Completed 1 episode"
                 )
+            self._emit_status()
         except Exception as exc:
             logger.exception("Single research episode failed")
             with self._lock:
                 self._state = "error"
                 self._last_error = str(exc)
                 self._activity = f"Error: {exc}"
+            self._emit_status()
 
     def _run_loop(self) -> None:
         try:
@@ -685,6 +846,7 @@ class AutonomousResearchAgent:
                 if cfg_snap.auto_pause_for_chat and self._is_chat_busy():
                     with self._lock:
                         self._activity = "Waiting for active user chat to finish"
+                    self._emit_status()
                     self._stop_event.wait(0.6)
                     continue
 
@@ -692,6 +854,7 @@ class AutonomousResearchAgent:
                     with self._lock:
                         self._state = "paused"
                         self._activity = f"Reached run cap ({cfg_snap.max_episodes_per_run} episodes)"
+                    self._emit_status()
                     return
 
                 ep = self.run_one_episode()
@@ -699,11 +862,11 @@ class AutonomousResearchAgent:
                     with self._lock:
                         self._state = "paused"
                         self._activity = "Frontier saturated — add seeds or switch specialized pack"
+                    self._emit_status()
                     return
                 if ep.get("status") == "cancelled":
                     if self._stop_event.is_set():
                         break
-                    # Cancelled transiently due to user chat preemption; wait and retry next cycle
                     self._stop_event.wait(0.8)
                     continue
                 with self._lock:
@@ -713,18 +876,21 @@ class AutonomousResearchAgent:
                 if pause_s > 0.0 and not self._stop_event.is_set():
                     with self._lock:
                         self._activity = f"Cooling down ({pause_s:.1f}s) before next episode"
+                    self._emit_status()
                     self._stop_event.wait(pause_s)
 
             with self._lock:
                 if self._state != "error":
                     self._state = "paused"
                     self._activity = "Paused"
+            self._emit_status()
         except Exception as exc:
             logger.exception("Autonomous research loop terminated with error")
             with self._lock:
                 self._state = "error"
                 self._last_error = str(exc)
                 self._activity = f"Error: {exc}"
+            self._emit_status()
 
     # ---------- Curiosity Frontier Selection ----------
     def _score_unscored_frontier(self, pack_id: str) -> None:
@@ -793,6 +959,7 @@ class AutonomousResearchAgent:
         skip_ntp: bool,
         consolidate_slots: bool,
         reward_fn: Callable[[dict[str, Any]], Optional[float]],
+        step_num: int = 1,
     ) -> dict[str, Any]:
         params = GenerationParams(
             max_tokens=int(cfg.max_answer_tokens),
@@ -832,9 +999,25 @@ class AutonomousResearchAgent:
                 ):
                     et = evt.get("type")
                     if et == "delta":
-                        ans_chunks.append(evt.get("text", ""))
+                        piece = evt.get("text", "")
+                        if piece:
+                            ans_chunks.append(piece)
+                            self._emit({"type": "answer_delta", "step": step_num, "text": piece})
                     elif et == "think_delta":
-                        think_chunks.append(evt.get("text", ""))
+                        t_piece = evt.get("text", "")
+                        if t_piece:
+                            think_chunks.append(t_piece)
+                            self._emit({"type": "think_delta", "step": step_num, "text": t_piece})
+                    elif et == "think_done":
+                        self._emit(
+                            {
+                                "type": "think_done",
+                                "step": step_num,
+                                "thinking_tokens": evt.get("thinking_tokens", 0),
+                                "thinking_elapsed_sec": evt.get("thinking_elapsed_sec", 0.0),
+                                "budget_hit": bool(evt.get("budget_hit", False)),
+                            }
+                        )
                     elif et == "online_update":
                         online_update = evt.get("online")
                     elif et == "done":
@@ -886,6 +1069,16 @@ class AutonomousResearchAgent:
         question = item["question"]
         ep_conv_id = f"research_{fid}_{int(t0)}"
         self.db.update_frontier_item(fid, status="active", inc_attempts=True)
+        self._emit(
+            {
+                "type": "episode_start",
+                "episode_id": ep_conv_id,
+                "pack_id": pack.pack_id,
+                "question": question,
+                "depth": int(item["depth"]),
+                "priority": item["priority"],
+            }
+        )
 
         enabled_upper = ", ".join(f"{s.upper()}(...)" for s in cfg.enabled_sources)
         prior_notes = self._relevant_findings_context(pack.pack_id, question)
@@ -895,6 +1088,8 @@ class AutonomousResearchAgent:
             # ===== STEP 1: Hypothesize & Select Research Action =====
             with self._lock:
                 self._activity = f"[Step 1] Hypothesizing & choosing tool: {question[:68]}"
+            self._emit_status()
+            self._emit({"type": "step_start", "step": 1, "label": "Hypothesize & choose research tool"})
 
             step1_sys = (
                 "[SIXEYES_RESEARCH_STEP1]\n"
@@ -934,15 +1129,26 @@ class AutonomousResearchAgent:
                 skip_ntp=True,
                 consolidate_slots=False,
                 reward_fn=_reward_step1,
+                step_num=1,
             )
 
             if res1["stopped"]:
                 self.db.update_frontier_item(fid, status="queued")
                 self.engine.clear_pending_turn(ep_conv_id)
+                self._emit({"type": "episode_cancelled", "question": question})
                 return {"status": "cancelled", "question": question}
 
             parsed1 = step1_ver_box.get("parsed") or parse_step1_output(res1["answer"])
             ver1 = step1_ver_box.get("verifier") or {"r_ext": 0.0, "notes": []}
+            self._emit(
+                {
+                    "type": "step_update",
+                    "step": 1,
+                    "r_ext": ver1.get("r_ext", 0.0),
+                    "verifier": ver1,
+                    "online": ((res1.get("online") or {}).get("telemetry")),
+                }
+            )
 
             # ===== TOOL EXECUTION (External World / Sandbox) =====
             act_type = parsed1["action_type"]
@@ -961,6 +1167,15 @@ class AutonomousResearchAgent:
 
             with self._lock:
                 self._activity = f"[Tool: {act_type.upper()}] {act_query[:68]}"
+            self._emit_status()
+            self._emit(
+                {
+                    "type": "tool_start",
+                    "source": act_type,
+                    "query": act_query,
+                    "used_fallback": used_fallback,
+                }
+            )
 
             tool_res = dispatch_research_tool(
                 act_type,
@@ -986,6 +1201,21 @@ class AutonomousResearchAgent:
                         used_fallback = True
                         break
 
+            self._emit(
+                {
+                    "type": "tool_result",
+                    "source": tool_res.source,
+                    "query": tool_res.query,
+                    "ok": tool_res.ok,
+                    "title": tool_res.title,
+                    "evidence_preview": tool_res.evidence_text[:500],
+                    "urls": tool_res.urls,
+                    "python_exit_code": tool_res.python_exit_code,
+                    "error": tool_res.error,
+                    "elapsed_sec": tool_res.elapsed_sec,
+                }
+            )
+
             # If harness rescued a failed/invalid Step 1 action via fallback, clear pending Pass B buffer
             # so Step 1's broken action is NOT credited for the harness's rescued evidence!
             if used_fallback:
@@ -994,6 +1224,8 @@ class AutonomousResearchAgent:
             # ===== STEP 2: External Evidence Ingestion (Online NTP) + Direct Synthesis + t+1 Credit =====
             with self._lock:
                 self._activity = f"[Step 2] Synthesizing verified direct result ({tool_res.source.upper()})"
+            self._emit_status()
+            self._emit({"type": "step_start", "step": 2, "label": f"Synthesize verified direct result ({tool_res.source.upper()})"})
 
             step2_sys = (
                 "[SIXEYES_RESEARCH_STEP2]\n"
@@ -1041,6 +1273,7 @@ class AutonomousResearchAgent:
                 skip_ntp=step2_skip_ntp,
                 consolidate_slots=True,
                 reward_fn=_reward_step2,
+                step_num=2,
             )
 
             # End episode boundary cleanly so next unrelated question does not inherit this episode's Pass B buffer
@@ -1048,10 +1281,20 @@ class AutonomousResearchAgent:
 
             if res2["stopped"]:
                 self.db.update_frontier_item(fid, status="queued")
+                self._emit({"type": "episode_cancelled", "question": question})
                 return {"status": "cancelled", "question": question}
 
             parsed2 = step2_ver_box.get("parsed") or parse_step2_output(res2["answer"])
             ver2 = step2_ver_box.get("verifier") or {"r_ext": 0.0, "notes": []}
+            self._emit(
+                {
+                    "type": "step_update",
+                    "step": 2,
+                    "r_ext": ver2.get("r_ext", 0.0),
+                    "verifier": ver2,
+                    "online": ((res2.get("online") or {}).get("telemetry")),
+                }
+            )
 
             r_ext_1 = float(ver1.get("r_ext", 0.0))
             r_ext_2 = float(ver2.get("r_ext", 0.0))
@@ -1191,6 +1434,8 @@ class AutonomousResearchAgent:
                 }
             )
 
+            self._emit({"type": "episode_done", "episode": episode})
+
             stats_now = self.db.get_summary_stats()
             if cfg.watchdog_every > 0 and stats_now["episodes_total"] % int(cfg.watchdog_every) == 0:
                 try:
@@ -1202,6 +1447,7 @@ class AutonomousResearchAgent:
         except Exception:
             self.db.update_frontier_item(fid, status="queued")
             self.engine.clear_pending_turn(ep_conv_id)
+            self._emit({"type": "episode_cancelled", "question": question})
             raise
 
     # ---------- Coherence Watchdog & Rollback ----------
@@ -1278,10 +1524,12 @@ class AutonomousResearchAgent:
                 snapshot_name=snap_name,
                 detail=detail,
             )
+            self._emit({"type": "watchdog", "run": rec})
             return rec
         finally:
             with self._lock:
                 self._activity = prev_act
+            self._emit_status()
 
     def _get_cached_local_docs(self) -> list[dict[str, Any]]:
         now = time.monotonic()

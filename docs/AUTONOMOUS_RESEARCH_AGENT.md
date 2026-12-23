@@ -249,6 +249,7 @@ Unattended continual RL requires hard protection against drift or collapse:
 | Method & Path | Purpose |
 | --- | --- |
 | `GET /api/research` | Full research state: status, active pack, all 6 packs, stats, frontier, findings, recent episodes, watchdog history, rollback snapshots, and indexed local docs. |
+| `GET /api/research/stream` | Real-time SSE live event & token feed (`snapshot`, `status`, `episode_start`, `step_start`, `think_delta`, `think_done`, `answer_delta`, `tool_start`, `tool_result`, `step_update`, `episode_done`, `watchdog`). |
 | `POST /api/research/start` | Start continuous autonomous research loop (`409` if single-step is active; `503` if model still loading). |
 | `POST /api/research/pause` | Pause loop (`{"immediate": false}` finishes current episode; `{"immediate": true}` cancels active step cleanly). |
 | `POST /api/research/step` | Run exactly 1 autonomous research episode asynchronously (`409` if already running or chat active). |
@@ -273,7 +274,7 @@ Unattended continual RL requires hard protection against drift or collapse:
 3. Choose a **Specialized Field Pack**, toggle which of the 5 sources (`Wikipedia`, `arXiv`, `Web Search`, `Local Docs`, `Python Sandbox`) should be active, and click **`Apply Loop Config`**.
    - *(Optional)* Drop domain PDFs/Markdown/papers into `/workspace/research_docs` (shown in the **Watchdog & Local Docs** sub-tab).
    - *(Optional)* Tune `Online LR` (`1e-5`–`3e-5`), `Extrinsic weight` (`0.6`), and `kl_anchor_weight` (`0.05`–`0.10`) in **`⚙ Hyperparams → Online RL`**.
-4. Click **`Step (1 Episode)`** first to inspect a complete episode in **Live Episodes** (Prediction → Tool Evidence → Verified Direct Result → `r_ext`, `DA`/`5-HT`, `ΔNLL`, `Python PASS/FAIL`).
+4. Click **`Step (1 Episode)`** first to watch the episode stream live token-by-token in **Live Episodes** (real-time `<think>` thoughts, `PREDICTION`, `ACTION`, live tool query/evidence, `VERDICT` + `DIRECT_RESULT`, and `r_ext` / `DA` / `5-HT` / `ΔNLL` / `Python PASS|FAIL` telemetry via `GET /api/research/stream`).
 5. Click **`▶ Start Autonomous Loop`** to run continuously. You can switch back to **`Chat`** at any time—the research loop yields cooperatively (`auto_pause_for_chat = true`) when you chat, and you can inspect verified specialization in **Verified Findings** or roll back from **Watchdog & Local Docs**.
 
 ### Option B: Headless CLI Runner (tmux / Background RunPod Job)
